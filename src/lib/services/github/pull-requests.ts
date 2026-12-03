@@ -92,9 +92,18 @@ export function mapMergeStatus(state: string | null | undefined): MergeStatus {
 }
 
 export function mapReviewDecision(reviews: readonly GitHubReview[]): ReviewDecision | null {
-  if (reviews.length === 0) return 'review_required';
+  // The endpoint returns the full history, oldest first. Only a reviewer's latest
+  // decision counts. Comments and dismissed reviews carry no decision, so they
+  // leave an earlier one in place.
+  const latest = new Map<string, string>();
+  reviews.forEach((r, index) => {
+    if (r.state === 'APPROVED' || r.state === 'CHANGES_REQUESTED') {
+      // Deleted accounts have no login. Keyed apart, none of them can override another.
+      latest.set(r.user?.login ?? `#${index}`, r.state);
+    }
+  });
 
-  const states = reviews.map((r) => r.state);
+  const states = [...latest.values()];
   if (states.includes('CHANGES_REQUESTED')) return 'changes_requested';
   if (states.includes('APPROVED')) return 'approved';
   return 'review_required';
