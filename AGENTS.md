@@ -61,6 +61,7 @@ cd src-tauri && cargo clippy -- -D warnings
 ```
 
 - CI runs lint, check and test on ubuntu, then `cargo fmt --check`, clippy and `cargo test` on macOS
+- Actions in `.github/workflows` are pinned to a commit SHA with the version as a comment, never to a tag or branch. Dependabot (`.github/dependabot.yml`) opens weekly grouped updates for actions, npm and cargo
 - Svelte 5 runes (`$state`, `$derived`, `$effect`), no legacy stores
 - Prettier: single quotes, no trailing commas, 100 character width, `prettier-plugin-svelte`
 - The `$lib` alias resolves to `src/lib`
