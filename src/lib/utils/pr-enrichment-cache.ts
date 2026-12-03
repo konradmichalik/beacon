@@ -40,3 +40,18 @@ export function mergeCachedEnrichment(
     return pr;
   });
 }
+
+/**
+ * Whether a PR has to go through enrichment in this poll. GitHub does not bump
+ * `updated_at` when a check run finishes, so a cached PR with a running CI or an
+ * unresolved merge status would never refresh on its own. It keeps showing its
+ * last known values meanwhile and is fetched again on every poll until it settles.
+ */
+export function needsEnrichment(pr: UnifiedPullRequest): boolean {
+  if (pr.enrichment === 'pending') return true;
+  return (
+    pr.source === 'github' &&
+    pr.enrichment === 'enriched' &&
+    (pr.ciStatus === 'pending' || pr.mergeStatus === 'unknown')
+  );
+}

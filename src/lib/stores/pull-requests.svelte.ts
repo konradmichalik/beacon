@@ -16,7 +16,7 @@ import {
   pruneSyntheticNotifications
 } from './notifications.svelte';
 import { demoPullRequests } from '$lib/utils/demo-data-prs';
-import { mergeCachedEnrichment } from '$lib/utils/pr-enrichment-cache';
+import { mergeCachedEnrichment, needsEnrichment } from '$lib/utils/pr-enrichment-cache';
 import { detectPRTransitions, type PRStateSnapshot } from '$lib/utils/pr-transitions';
 import { buildSyntheticNotification } from '$lib/utils/synthetic-notifications';
 
@@ -329,10 +329,10 @@ export async function refreshPullRequests(): Promise<void> {
     hasLoadedOnce = true;
   }
 
-  // Phase 2: Enrich in background (if enabled), only the PRs still pending
+  // Phase 2: Enrich in background (if enabled), only the PRs that need it
   if (settingsState.enrichPullRequests) {
     enrichmentController = new AbortController();
-    const pending = pullRequests.filter((pr) => pr.enrichment === 'pending');
+    const pending = pullRequests.filter(needsEnrichment);
     enrichAllPRs(pending, enrichmentController.signal).catch(() => {});
   } else {
     pullRequests = pullRequests.map((pr) => ({ ...pr, enrichment: 'skipped' as const }));
