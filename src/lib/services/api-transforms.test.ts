@@ -234,6 +234,61 @@ describe('GitHub PR: mapReviewDecision', () => {
     const reviews: GitHubReview[] = [{ state: 'COMMENTED', user: { login: 'alice' } }];
     expect(ghMapReviewDecision(reviews)).toBe('review_required');
   });
+
+  it('returns "approved" when the same reviewer approved after requesting changes', () => {
+    const reviews: GitHubReview[] = [
+      { state: 'CHANGES_REQUESTED', user: { login: 'alice' } },
+      { state: 'APPROVED', user: { login: 'alice' } }
+    ];
+    expect(ghMapReviewDecision(reviews)).toBe('approved');
+  });
+
+  it('returns "changes_requested" when another reviewer still requests changes', () => {
+    const reviews: GitHubReview[] = [
+      { state: 'CHANGES_REQUESTED', user: { login: 'bob' } },
+      { state: 'APPROVED', user: { login: 'alice' } },
+      { state: 'CHANGES_REQUESTED', user: { login: 'alice' } },
+      { state: 'APPROVED', user: { login: 'alice' } }
+    ];
+    expect(ghMapReviewDecision(reviews)).toBe('changes_requested');
+  });
+
+  it('keeps an approval when the same reviewer comments afterwards', () => {
+    const reviews: GitHubReview[] = [
+      { state: 'APPROVED', user: { login: 'alice' } },
+      { state: 'COMMENTED', user: { login: 'alice' } }
+    ];
+    expect(ghMapReviewDecision(reviews)).toBe('approved');
+  });
+
+  it('keeps a change request when the same reviewer comments afterwards', () => {
+    const reviews: GitHubReview[] = [
+      { state: 'CHANGES_REQUESTED', user: { login: 'alice' } },
+      { state: 'COMMENTED', user: { login: 'alice' } }
+    ];
+    expect(ghMapReviewDecision(reviews)).toBe('changes_requested');
+  });
+
+  it('does not let a review from a deleted account override another one', () => {
+    const reviews: GitHubReview[] = [
+      { state: 'CHANGES_REQUESTED', user: null },
+      { state: 'APPROVED', user: null }
+    ];
+    expect(ghMapReviewDecision(reviews)).toBe('changes_requested');
+  });
+
+  it('ignores a dismissed review', () => {
+    const reviews: GitHubReview[] = [{ state: 'DISMISSED', user: { login: 'alice' } }];
+    expect(ghMapReviewDecision(reviews)).toBe('review_required');
+  });
+
+  it('keeps an earlier approval when a later review of the same reviewer was dismissed', () => {
+    const reviews: GitHubReview[] = [
+      { state: 'APPROVED', user: { login: 'alice' } },
+      { state: 'DISMISSED', user: { login: 'alice' } }
+    ];
+    expect(ghMapReviewDecision(reviews)).toBe('approved');
+  });
 });
 
 describe('GitHub PR: hasUserReviewed', () => {
