@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { mergeCachedEnrichment } from './pr-enrichment-cache';
+import { mergeCachedEnrichment, needsEnrichment } from './pr-enrichment-cache';
 import type { UnifiedPullRequest } from '$lib/types';
 
 function makePR(overrides: Partial<UnifiedPullRequest> = {}): UnifiedPullRequest {
@@ -146,5 +146,45 @@ describe('mergeCachedEnrichment', () => {
     expect(mergeCachedEnrichment([], [])).toEqual([]);
     const fresh = [makePR()];
     expect(mergeCachedEnrichment(fresh, [])).toEqual(fresh);
+  });
+});
+
+describe('needsEnrichment', () => {
+  it('enriches a PR whose enrichment is still pending', () => {
+    expect(needsEnrichment(makePR({ enrichment: 'pending' }))).toBe(true);
+  });
+
+  it('enriches a cached GitHub PR again while its CI status is pending', () => {
+    const pr = makePR({ enrichment: 'enriched', ciStatus: 'pending', mergeStatus: 'blocked' });
+    expect(needsEnrichment(pr)).toBe(true);
+  });
+
+  it('enriches a cached GitHub PR again while its merge status is unknown', () => {
+    const pr = makePR({ enrichment: 'enriched', ciStatus: 'success', mergeStatus: 'unknown' });
+    expect(needsEnrichment(pr)).toBe(true);
+  });
+
+  it('serves a GitHub PR with a settled CI and merge status from the cache', () => {
+    const pr = makePR({ enrichment: 'enriched', ciStatus: 'success', mergeStatus: 'mergeable' });
+    expect(needsEnrichment(pr)).toBe(false);
+  });
+
+  it('serves a GitHub PR with a failed CI and a blocked merge status from the cache', () => {
+    const pr = makePR({ enrichment: 'enriched', ciStatus: 'failure', mergeStatus: 'blocked' });
+    expect(needsEnrichment(pr)).toBe(false);
+  });
+
+  it('leaves a GitLab PR alone, its CI status comes with every list response', () => {
+    const pr = makePR({
+      source: 'gitlab',
+      enrichment: 'enriched',
+      ciStatus: 'pending',
+      mergeStatus: 'unknown'
+    });
+    expect(needsEnrichment(pr)).toBe(false);
+  });
+
+  it('leaves a skipped PR alone', () => {
+    expect(needsEnrichment(makePR({ enrichment: 'skipped' }))).toBe(false);
   });
 });
