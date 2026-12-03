@@ -80,6 +80,8 @@ pub fn spawn_loop(app: AppHandle) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
         let client = reqwest::Client::builder()
             .user_agent("Beacon")
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30))
             .build()
             .expect("http client");
 
