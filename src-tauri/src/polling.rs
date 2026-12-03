@@ -447,7 +447,7 @@ fn gh_url(n: &GHNotification) -> String {
     }
 }
 
-async fn gh_detail(client: &reqwest::Client, url: &str, token: &str) -> GHDetail {
+async fn gh_detail(client: &reqwest::Client, url: &str, token: &str) -> Option<GHDetail> {
     let resp = client
         .get(url)
         .header("Authorization", format!("Bearer {token}"))
@@ -457,13 +457,13 @@ async fn gh_detail(client: &reqwest::Client, url: &str, token: &str) -> GHDetail
         .await;
     match resp {
         Ok(r) if r.status().is_success() => match r.json::<GHDetail>().await {
-            Ok(d) => d,
+            Ok(d) => Some(d),
             Err(e) => {
                 crate::debug_log::error(
                     "github",
                     &format!("detail JSON parse failed for {url}: {e}"),
                 );
-                GHDetail::default()
+                None
             }
         },
         Ok(r) => {
@@ -471,13 +471,47 @@ async fn gh_detail(client: &reqwest::Client, url: &str, token: &str) -> GHDetail
                 "github",
                 &format!("detail fetch {} returned {}", url, r.status()),
             );
-            GHDetail::default()
+            detail_status_is_final(r.status()).then(GHDetail::default)
         }
         Err(e) => {
             crate::debug_log::error("github", &format!("detail fetch failed for {url}: {e}"));
-            GHDetail::default()
+            None
         }
     }
+}
+
+/// A deleted or inaccessible subject answers the same way on every retry, so
+/// the empty fallback is cached instead of refetching the list on each poll.
+fn detail_status_is_final(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
+    )
+}
+
+/// Maps a detail response to the cached shape. The flag is `false` when the
+/// fetch failed: the empty fallback is still shown but must not be cached,
+/// otherwise it sticks until the notification's `updated_at` changes.
+fn detail_outcome(fetched: Option<GHDetail>) -> (CachedDetail, bool) {
+    let cacheable = fetched.is_some();
+    let raw = fetched.unwrap_or_default();
+    let author = raw.user.map(|u| Author {
+        login: u.login,
+        avatar_url: u.avatar_url,
+    });
+    let state = match (raw.state.as_deref(), raw.merged) {
+        (Some("closed"), true) => Some("merged".into()),
+        (Some("closed"), false) => Some("closed".into()),
+        (Some("open"), _) => Some("open".into()),
+        _ => None,
+    };
+    let detail = CachedDetail {
+        author,
+        state,
+        html_url: raw.html_url,
+        draft: raw.draft,
+    };
+    (detail, cacheable)
 }
 
 fn thirty_days_ago_iso() -> String {
@@ -670,30 +704,15 @@ async fn fetch_github(
         let username = config.username.clone();
         let semaphore = semaphore.clone();
         handles.push(tokio::spawn(async move {
-            let detail = match cached {
-                Some(d) => d,
+            let (detail, cacheable) = match cached {
+                Some(d) => (d, true),
                 None => {
                     let _permit = semaphore.acquire_owned().await;
-                    let raw = match n.subject.url {
+                    let fetched = match n.subject.url {
                         Some(ref url) => gh_detail(&c, url, &token).await,
-                        None => GHDetail::default(),
+                        None => Some(GHDetail::default()),
                     };
-                    let author = raw.user.map(|u| Author {
-                        login: u.login,
-                        avatar_url: u.avatar_url,
-                    });
-                    let state = match (raw.state.as_deref(), raw.merged) {
-                        (Some("closed"), true) => Some("merged".into()),
-                        (Some("closed"), false) => Some("closed".into()),
-                        (Some("open"), _) => Some("open".into()),
-                        _ => None,
-                    };
-                    CachedDetail {
-                        author,
-                        state,
-                        html_url: raw.html_url,
-                        draft: raw.draft,
-                    }
+                    detail_outcome(fetched)
                 }
             };
 
@@ -724,19 +743,29 @@ async fn fetch_github(
                     draft,
                 })
             };
-            (key, detail, item)
+            (key, detail, cacheable, item)
         }));
     }
 
     let mut results = Vec::new();
     let mut detail_cache: HashMap<(String, String), CachedDetail> = HashMap::new();
+    let mut any_failed = false;
     for h in handles {
-        if let Ok((key, detail, item)) = h.await {
-            detail_cache.insert(key, detail);
+        if let Ok((key, detail, cacheable, item)) = h.await {
+            if cacheable {
+                detail_cache.insert(key, detail);
+            } else {
+                any_failed = true;
+            }
             if let Some(n) = item {
                 results.push(n);
             }
         }
+    }
+    // Without a stored timestamp the next poll cannot get a 304, so the failed
+    // details are fetched again instead of the degraded results being reused.
+    if any_failed {
+        last_modified = None;
     }
     GhFetch::Modified {
         last_modified,
@@ -1319,6 +1348,52 @@ mod tests {
     fn gh_type_defaults_to_other() {
         assert_eq!(gh_type("CheckSuite"), "other");
         assert_eq!(gh_type(""), "other");
+    }
+
+    // ── GitHub detail cache decision ─────────────────────────────
+
+    #[test]
+    fn detail_outcome_caches_successful_fetch() {
+        let raw = GHDetail {
+            html_url: Some("https://github.com/o/r/pull/1".into()),
+            state: Some("closed".into()),
+            merged: true,
+            draft: Some(false),
+            user: Some(GHUser {
+                login: "octo".into(),
+                avatar_url: "https://avatar".into(),
+            }),
+        };
+        let (detail, cacheable) = detail_outcome(Some(raw));
+        assert!(cacheable);
+        assert_eq!(detail.state.as_deref(), Some("merged"));
+        assert_eq!(detail.author.map(|a| a.login), Some("octo".to_string()));
+    }
+
+    #[test]
+    fn detail_outcome_does_not_cache_failed_fetch() {
+        let (detail, cacheable) = detail_outcome(None);
+        assert!(!cacheable);
+        assert!(detail.author.is_none());
+        assert!(detail.state.is_none());
+        assert!(detail.html_url.is_none());
+    }
+
+    #[test]
+    fn detail_outcome_caches_empty_detail_without_subject_url() {
+        let (_, cacheable) = detail_outcome(Some(GHDetail::default()));
+        assert!(cacheable);
+    }
+
+    #[test]
+    fn detail_status_is_final_only_for_missing_subjects() {
+        assert!(detail_status_is_final(reqwest::StatusCode::NOT_FOUND));
+        assert!(detail_status_is_final(reqwest::StatusCode::GONE));
+        assert!(!detail_status_is_final(reqwest::StatusCode::FORBIDDEN));
+        assert!(!detail_status_is_final(
+            reqwest::StatusCode::TOO_MANY_REQUESTS
+        ));
+        assert!(!detail_status_is_final(reqwest::StatusCode::BAD_GATEWAY));
     }
 
     // ── GitHub URL construction ──────────────────────────────────
