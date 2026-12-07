@@ -172,9 +172,12 @@ fn apply_icon(
 ) -> Result<(), String> {
     tray.with_inner_tray_icon(move |inner| -> Result<(), String> {
         let icon = tray_icon::Icon::from_rgba(rgba, w, h).map_err(|e| e.to_string())?;
-        inner
-            .set_icon_with_as_template(Some(icon), as_template)
-            .map_err(|e| e.to_string())
+        if as_template {
+            inner.set_icon_templated(Some(icon))
+        } else {
+            inner.set_icon(Some(icon))
+        }
+        .map_err(|e| e.to_string())
     })
     .map_err(|e| e.to_string())?
 }

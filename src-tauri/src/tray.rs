@@ -288,8 +288,7 @@ pub fn create_tray(app: &App) -> Result<(), Box<dyn std::error::Error>> {
         .expect("failed to load tray icon");
 
     let _tray = TrayIconBuilder::with_id(TRAY_ID)
-        .icon(icon)
-        .icon_as_template(cfg!(target_os = "macos"))
+        .icon_templated(icon)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .tooltip("Beacon")
