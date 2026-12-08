@@ -816,6 +816,8 @@ pub fn run() {
             keychain::keychain_get_token,
             keychain::keychain_delete_token,
             keychain::keychain_unlock,
+            keychain::keychain_set_backend,
+            keychain::keychain_uses_security_tool,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

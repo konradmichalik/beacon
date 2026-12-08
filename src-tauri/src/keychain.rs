@@ -1,5 +1,6 @@
 mod bundle;
 mod legacy;
+mod security_cli;
 
 use bundle::{Access, Bundle, TokenRead, TokenStore};
 use security_framework::base::Error as SecError;
@@ -10,6 +11,7 @@ use security_framework::passwords::{
 use security_framework_sys::base::errSecItemNotFound;
 use serde_json::Value;
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use tauri::Emitter;
 use tauri_plugin_store::StoreExt;
@@ -19,9 +21,19 @@ use tauri_plugin_store::StoreExt;
 /// item means one dialog instead of one per forge.
 const SERVICE: &str = "com.beacon.notifications";
 const ITEM_ACCOUNT: &str = "tokens";
+/// The security tool's item. It must not be the same item as `ITEM_ACCOUNT`:
+/// `add-generic-password -U` would update that one in place, keep its owner and
+/// its prompts, and moving between the backends would delete what it just wrote.
+const TOOL_ITEM_ACCOUNT: &str = "tokens-security-tool";
 
 /// settings.json key of the app version whose build last re-created the item.
 const BOUND_VERSION_KEY: &str = "keychain-bound-version";
+
+/// settings.json key of the chosen backend, `"security"` or absent. Its own key
+/// rather than part of the frontend's `settings` object, which the frontend
+/// rewrites as a whole and Rust must read before any webview exists.
+const BACKEND_KEY: &str = "keychain-backend";
+const BACKEND_SECURITY: &str = "security";
 
 /// `errSecInteractionNotAllowed` (SecBase.h): a read that would have shown the
 /// authorization dialog while user interaction is switched off.
@@ -78,13 +90,17 @@ fn error_text(code: i32, message: String) -> String {
 fn load_item(service: &str, account: &str, access: Access) -> Result<Bundle, String> {
     crate::debug_log::info("keychain", "reading token item from Keychain");
     match read_item(service, account, access) {
-        Ok(bytes) => Ok(bundle::parse(&bytes).unwrap_or_else(|e| {
-            crate::debug_log::error("keychain", &format!("{e}, starting with an empty one"));
-            Bundle::new()
-        })),
+        Ok(bytes) => Ok(parse_or_empty(&bytes)),
         Err(e) if e.code() == errSecItemNotFound => Ok(Bundle::new()),
         Err(e) => Err(error_text(e.code(), e.to_string())),
     }
+}
+
+fn parse_or_empty(bytes: &[u8]) -> Bundle {
+    bundle::parse(bytes).unwrap_or_else(|e| {
+        crate::debug_log::error("keychain", &format!("{e}, starting with an empty one"));
+        Bundle::new()
+    })
 }
 
 /// Write the combined item. Without any token left the item is removed rather
@@ -97,12 +113,59 @@ fn persist_item(service: &str, account: &str, bundle: &Bundle) -> Result<(), Str
     set_generic_password(service, account, &bytes).map_err(|e| e.to_string())
 }
 
+/// Where the combined item lives. The item the security tool creates trusts the
+/// tool itself, so reading it needs no dialog and `access` only matters for the
+/// system Keychain.
+#[derive(Clone, Copy, PartialEq)]
+enum Backend {
+    Keychain,
+    SecurityTool,
+}
+
+/// Set once at startup from settings.json and by `keychain_set_backend`.
+static USE_SECURITY_TOOL: AtomicBool = AtomicBool::new(false);
+
+fn backend() -> Backend {
+    if USE_SECURITY_TOOL.load(Ordering::Relaxed) {
+        Backend::SecurityTool
+    } else {
+        Backend::Keychain
+    }
+}
+
+fn load_from(backend: Backend, access: Access) -> Result<Bundle, String> {
+    match backend {
+        Backend::Keychain => load_item(SERVICE, ITEM_ACCOUNT, access),
+        Backend::SecurityTool => security_cli::read(SERVICE, TOOL_ITEM_ACCOUNT)
+            .map(|bytes| bytes.map_or_else(Bundle::new, |bytes| parse_or_empty(&bytes))),
+    }
+}
+
+fn persist_to(backend: Backend, bundle: &Bundle) -> Result<(), String> {
+    match backend {
+        Backend::Keychain => persist_item(SERVICE, ITEM_ACCOUNT, bundle),
+        Backend::SecurityTool if bundle.is_empty() => {
+            security_cli::delete(SERVICE, TOOL_ITEM_ACCOUNT)
+        }
+        Backend::SecurityTool => {
+            security_cli::write(SERVICE, TOOL_ITEM_ACCOUNT, &bundle::serialize(bundle)?)
+        }
+    }
+}
+
+fn remove_from(backend: Backend) -> Result<(), String> {
+    match backend {
+        Backend::Keychain => delete_item(SERVICE, ITEM_ACCOUNT).map_err(|e| e.to_string()),
+        Backend::SecurityTool => security_cli::delete(SERVICE, TOOL_ITEM_ACCOUNT),
+    }
+}
+
 fn load_tokens(access: Access) -> Result<Bundle, String> {
-    load_item(SERVICE, ITEM_ACCOUNT, access)
+    load_from(backend(), access)
 }
 
 fn persist_tokens(bundle: &Bundle) -> Result<(), String> {
-    persist_item(SERVICE, ITEM_ACCOUNT, bundle)
+    persist_to(backend(), bundle)
 }
 
 /// Read the token of an old per-forge item. A missing item is `Ok(None)`.
@@ -180,12 +243,100 @@ pub fn keychain_unlock(app: tauri::AppHandle) -> Result<(), String> {
     }
 }
 
+/// The setting that moves the tokens to the other backend. They are written
+/// there first and the choice is saved next, so a failure up to that point
+/// leaves the old item in charge, and the old item goes only once the new one
+/// is in place. A failed save takes the new item out again.
+fn move_tokens(
+    bundle: &Bundle,
+    write_new: impl FnOnce(&Bundle) -> Result<(), String>,
+    remove_new: impl FnOnce() -> Result<(), String>,
+    save_choice: impl FnOnce() -> Result<(), String>,
+    remove_old: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    write_new(bundle)?;
+    if let Err(e) = save_choice() {
+        if let Err(rollback) = remove_new() {
+            crate::debug_log::error("keychain", &format!("rollback failed: {rollback}"));
+        }
+        return Err(e);
+    }
+    if let Err(e) = remove_old() {
+        crate::debug_log::error("keychain", &format!("the old item stays: {e}"));
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn keychain_uses_security_tool() -> bool {
+    backend() == Backend::SecurityTool
+}
+
+/// Moves the tokens between the system Keychain and the `security` tool. The
+/// read from the old backend is the user's click, so it may show the dialog.
+#[tauri::command(async)]
+pub fn keychain_set_backend(app: tauri::AppHandle, use_security_tool: bool) -> Result<(), String> {
+    let from = backend();
+    let to = if use_security_tool {
+        Backend::SecurityTool
+    } else {
+        Backend::Keychain
+    };
+    if from == to {
+        return Ok(());
+    }
+    let store = app.store("settings.json").map_err(|e| e.to_string())?;
+
+    TOKENS.switch(|cached| {
+        let bundle = match cached {
+            Some(bundle) => bundle,
+            None => load_from(from, Access::Interactive)?,
+        };
+        move_tokens(
+            &bundle,
+            |bundle| persist_to(to, bundle),
+            || remove_from(to),
+            || {
+                let previous = [BACKEND_KEY, BOUND_VERSION_KEY].map(|key| (key, store.get(key)));
+                if use_security_tool {
+                    store.set(BACKEND_KEY, BACKEND_SECURITY);
+                } else {
+                    store.delete(BACKEND_KEY);
+                    // The item was just created by the running build.
+                    store.set(BOUND_VERSION_KEY, app.package_info().version.to_string());
+                }
+                store
+                    .save()
+                    .inspect_err(|_| {
+                        for (key, value) in &previous {
+                            match value {
+                                Some(value) => store.set(*key, value.clone()),
+                                None => {
+                                    store.delete(*key);
+                                }
+                            }
+                        }
+                    })
+                    .map_err(|e| e.to_string())
+            },
+            || remove_from(from),
+        )?;
+        USE_SECURITY_TOOL.store(use_security_tool, Ordering::Relaxed);
+        Ok(bundle)
+    })?;
+    let _ = app.emit("connections:changed", ());
+    Ok(())
+}
+
 /// After an update the item still names the previous build, and a plain
 /// "Allow" would ask again on every launch. The first unlock of a new version
 /// re-creates the item, which makes the running build its owner. The version is
 /// only recorded once that worked. A failed re-add is written back by the
 /// next read or update, the tokens stay in memory until then.
 fn rebind_to_running_build(app: &tauri::AppHandle) {
+    if backend() == Backend::SecurityTool {
+        return;
+    }
     let Ok(store) = app.store("settings.json") else {
         return;
     };
@@ -233,6 +384,12 @@ pub(crate) fn get_token(forge: &str, account: &str) -> TokenRead {
 /// fails, so it simply runs again on the next launch. The old items are read
 /// without a dialog here: if macOS would ask, they wait for the user's unlock.
 pub fn init(app: &tauri::App) {
+    if let Ok(store) = app.store("settings.json") {
+        let chosen = store.get(BACKEND_KEY);
+        if chosen.as_ref().and_then(Value::as_str) == Some(BACKEND_SECURITY) {
+            USE_SECURITY_TOOL.store(true, Ordering::Relaxed);
+        }
+    }
     migrate_plaintext(app, "github-config", "github", |_| {
         Some("github.com".to_string())
     });
@@ -434,6 +591,76 @@ mod tests {
     fn other_read_failures_keep_the_system_message() {
         assert_eq!(error_text(-128, "user canceled".into()), "user canceled");
         assert_eq!(error_text(-25293, "auth failed".into()), "auth failed");
+    }
+
+    #[test]
+    fn the_security_tool_has_an_item_of_its_own() {
+        assert_ne!(TOOL_ITEM_ACCOUNT, ITEM_ACCOUNT);
+    }
+
+    #[test]
+    fn move_tokens_writes_saves_and_only_then_removes_the_old_item() {
+        let log = RefCell::new(Vec::new());
+        let step = |name: &'static str| {
+            log.borrow_mut().push(name);
+            Ok(())
+        };
+
+        let result = move_tokens(
+            &Bundle::new(),
+            |_| step("write"),
+            || step("rollback"),
+            || step("save"),
+            || step("remove old"),
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(log.into_inner(), vec!["write", "save", "remove old"]);
+    }
+
+    #[test]
+    fn move_tokens_keeps_the_old_item_when_the_write_fails() {
+        let result = move_tokens(
+            &Bundle::new(),
+            |_| Err("no".to_string()),
+            || panic!("nothing to roll back"),
+            || panic!("must not save"),
+            || panic!("must not remove"),
+        );
+
+        assert_eq!(result, Err("no".to_string()));
+    }
+
+    #[test]
+    fn move_tokens_takes_the_new_item_out_when_the_choice_cannot_be_saved() {
+        let rolled_back = RefCell::new(false);
+
+        let result = move_tokens(
+            &Bundle::new(),
+            |_| Ok(()),
+            || {
+                *rolled_back.borrow_mut() = true;
+                Ok(())
+            },
+            || Err("disk".to_string()),
+            || panic!("must not remove"),
+        );
+
+        assert_eq!(result, Err("disk".to_string()));
+        assert!(rolled_back.into_inner());
+    }
+
+    #[test]
+    fn move_tokens_succeeds_when_the_old_item_cannot_be_removed() {
+        let result = move_tokens(
+            &Bundle::new(),
+            |_| Ok(()),
+            || Ok(()),
+            || Ok(()),
+            || Err("busy".to_string()),
+        );
+
+        assert_eq!(result, Ok(()));
     }
 
     #[test]

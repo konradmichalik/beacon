@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { ExternalLink, FolderOpen, Trash2, X } from '@lucide/svelte';
   import { settingsState, updateSettings } from '$lib/stores/settings.svelte';
   import type { BadgeMode, IndicatorColor, IndicatorMode } from '$lib/stores/settings.svelte';
@@ -7,6 +8,7 @@
   import { clearLog } from '$lib/utils/logger';
   import { repoShortName } from '$lib/utils/repository';
   import { isTauri } from '$lib/utils/storage';
+  import { setSecurityTool, usesSecurityTool } from '$lib/utils/keychain';
   import Button from '$lib/components/ui/Button.svelte';
   import IconButton from '$lib/components/ui/IconButton.svelte';
   import Segmented from '$lib/components/ui/Segmented.svelte';
@@ -16,6 +18,25 @@
   import SettingsRow from './SettingsRow.svelte';
 
   let activeMuteRules = $derived(getMuteRules());
+
+  let securityTool = $state(false);
+  let securityToolError = $state('');
+
+  onMount(() => {
+    usesSecurityTool()
+      .then((enabled) => (securityTool = enabled))
+      .catch(() => {});
+  });
+
+  async function toggleSecurityTool(enabled: boolean): Promise<void> {
+    securityToolError = '';
+    try {
+      await setSecurityTool(enabled);
+      securityTool = enabled;
+    } catch (error) {
+      securityToolError = typeof error === 'string' ? error : 'The token could not be moved.';
+    }
+  }
 
   async function invokeNative(command: string): Promise<void> {
     if (!isTauri()) return;
@@ -205,6 +226,21 @@
         Clear log
       </Button>
     </div>
+  {/if}
+  {#if isTauri()}
+    <SettingsRow
+      label="Store the token via the macOS security tool"
+      help="No prompt after updates. Any app running under your user account can then read the token without asking. Use a token with minimal rights: GitHub fine-grained with notifications only, GitLab with read_api."
+    >
+      <Switch
+        label="Store the token via the macOS security tool"
+        checked={securityTool}
+        onchange={toggleSecurityTool}
+      />
+    </SettingsRow>
+    {#if securityToolError}
+      <p class="px-3.5 py-2.5 text-xs text-destructive" role="alert">{securityToolError}</p>
+    {/if}
   {/if}
   <SettingsRow
     label="Export data for external apps"
