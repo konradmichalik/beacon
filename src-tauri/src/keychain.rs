@@ -1,94 +1,86 @@
+mod bundle;
+mod legacy;
+
+use bundle::{Bundle, TokenRead, TokenStore};
 use security_framework::base::Error as SecError;
 use security_framework::passwords::{
     delete_generic_password, get_generic_password, set_generic_password,
 };
-use security_framework_sys::base::{errSecItemNotFound, errSecParam};
+use security_framework_sys::base::errSecItemNotFound;
 use serde_json::Value;
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::LazyLock;
 use tauri_plugin_store::StoreExt;
 
-type TokenRead = Result<Option<String>, String>;
-type Slot = Arc<Mutex<Option<TokenRead>>>;
+/// One item holds the tokens of both forges, keyed by forge and account. Each
+/// release is ad-hoc signed, so macOS asks once per item after an update: one
+/// item means one dialog instead of one per forge.
+const SERVICE: &str = "com.beacon.notifications";
+const ITEM_ACCOUNT: &str = "tokens";
 
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
+type Tokens = TokenStore<fn() -> Result<Bundle, String>, fn(&Bundle) -> Result<(), String>>;
 
-/// In-memory copy of what the Keychain returned, so the poll loop and the
-/// frontend never trigger more than one read per item and launch. Every read
-/// is a chance for an authorization dialog (see `get_token`). Each item has its
-/// own slot, held during its read: a second caller for the same item waits for
-/// the first instead of raising a second dialog, while other items, and the
-/// synchronous Tauri commands on the main thread, are not held up by it.
-///
-/// A failed read is kept as well and only replaced by `store`, so a denied
-/// prompt does not come back on every poll.
-#[derive(Default)]
-struct TokenCache(Mutex<HashMap<(String, String), Slot>>);
-
-impl TokenCache {
-    fn slot(&self, service: &str, account: &str) -> Slot {
-        let mut slots = locked(&self.0);
-        slots
-            .entry((service.to_string(), account.to_string()))
-            .or_default()
-            .clone()
-    }
-
-    fn get_or_load(
-        &self,
-        service: &str,
-        account: &str,
-        load: impl FnOnce() -> TokenRead,
-    ) -> TokenRead {
-        let slot = self.slot(service, account);
-        let mut value = locked(&slot);
-        value.get_or_insert_with(load).clone()
-    }
-
-    fn store(&self, service: &str, account: &str, token: Option<String>) {
-        let slot = self.slot(service, account);
-        *locked(&slot) = Some(Ok(token));
-    }
-}
-
-static TOKENS: LazyLock<TokenCache> = LazyLock::new(TokenCache::default);
+static TOKENS: LazyLock<Tokens> = LazyLock::new(|| TokenStore::new(load_tokens, persist_tokens));
 
 /// Only these two forge identifiers may reach the Keychain. Without this
 /// allowlist a compromised or XSS'd webview could pass an attacker-chosen
-/// service string and read or overwrite unrelated Keychain items.
-fn service_id(forge: &str) -> Option<&'static str> {
+/// forge key and store tokens that do not belong to a connection.
+fn check_forge(forge: &str) -> Result<(), String> {
     match forge {
-        "github" => Some("com.beacon.notifications.github"),
-        "gitlab" => Some("com.beacon.notifications.gitlab"),
-        _ => None,
+        "github" | "gitlab" => Ok(()),
+        _ => Err(format!("unknown forge: {forge}")),
     }
 }
 
-/// Store `token` in the Keychain, creating or overwriting the item for
-/// `service`/`account`.
-fn set(service: &str, account: &str, token: &str) -> Result<(), SecError> {
-    set_generic_password(service, account, token.as_bytes())
+/// Read the combined item. A missing item is an empty bundle; a failed read
+/// (denied prompt, locked keychain) is `Err`, so callers can tell "never
+/// connected" apart from "temporarily unavailable" and an update never
+/// overwrites content it could not read.
+///
+/// Content that is not a bundle is treated as empty. It cannot be repaired,
+/// and refusing it would leave the user unable to save a token at all.
+fn load_item(service: &str, account: &str) -> Result<Bundle, String> {
+    crate::debug_log::info("keychain", "reading token item from Keychain");
+    match get_generic_password(service, account) {
+        Ok(bytes) => Ok(bundle::parse(&bytes).unwrap_or_else(|e| {
+            crate::debug_log::error("keychain", &format!("{e}, starting with an empty one"));
+            Bundle::new()
+        })),
+        Err(e) if e.code() == errSecItemNotFound => Ok(Bundle::new()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
-/// Read the token for `service`/`account`. A missing item is `Ok(None)`; any
-/// other failure (denied prompt, locked keychain) is `Err`, so callers can
-/// tell "never connected" apart from "temporarily unavailable".
-fn get(service: &str, account: &str) -> Result<Option<String>, SecError> {
+/// Write the combined item. Without any token left the item is removed rather
+/// than kept as an empty shell that still asks for access.
+fn persist_item(service: &str, account: &str, bundle: &Bundle) -> Result<(), String> {
+    if bundle.is_empty() {
+        return delete_item(service, account).map_err(|e| e.to_string());
+    }
+    let bytes = bundle::serialize(bundle)?;
+    set_generic_password(service, account, &bytes).map_err(|e| e.to_string())
+}
+
+fn load_tokens() -> Result<Bundle, String> {
+    load_item(SERVICE, ITEM_ACCOUNT)
+}
+
+fn persist_tokens(bundle: &Bundle) -> Result<(), String> {
+    persist_item(SERVICE, ITEM_ACCOUNT, bundle)
+}
+
+/// Read the token of an old per-forge item. A missing item is `Ok(None)`.
+fn get_legacy(service: &str, account: &str) -> Result<Option<String>, SecError> {
     match get_generic_password(service, account) {
-        Ok(bytes) => String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|_| SecError::from_code(errSecParam)),
+        Ok(bytes) => Ok(String::from_utf8(bytes).ok()),
         Err(e) if e.code() == errSecItemNotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-/// Remove the Keychain item for `service`/`account`. A missing item counts
-/// as success, matching the idempotent-delete semantics used elsewhere in
-/// the app (see `export::remove_if_exists`).
-fn delete(service: &str, account: &str) -> Result<(), SecError> {
+/// Remove a Keychain item. A missing item counts as success, matching the
+/// idempotent-delete semantics used elsewhere in the app (see
+/// `export::remove_if_exists`).
+fn delete_item(service: &str, account: &str) -> Result<(), SecError> {
     match delete_generic_password(service, account) {
         Ok(()) => Ok(()),
         Err(e) if e.code() == errSecItemNotFound => Ok(()),
@@ -96,71 +88,78 @@ fn delete(service: &str, account: &str) -> Result<(), SecError> {
     }
 }
 
-// ── Tauri commands (frontend-facing) ────────────────────────────
-
-#[tauri::command]
-pub fn keychain_set_token(forge: String, account: String, token: String) -> Result<(), String> {
-    let service = service_id(&forge).ok_or_else(|| format!("unknown forge: {forge}"))?;
-    set(service, &account, &token).map_err(|e| e.to_string())?;
-    TOKENS.store(service, &account, Some(token));
-    Ok(())
+fn put(forge: &str, account: &str, token: String) -> Result<(), String> {
+    check_forge(forge)?;
+    TOKENS.update(|bundle| bundle::set_token(bundle, forge, account, token))
 }
 
-#[tauri::command]
+// ── Tauri commands (frontend-facing) ────────────────────────────
+//
+// `async` runs these synchronous functions on the thread pool. They can wait
+// for the authorization dialog another caller is showing, and on the main
+// thread that would freeze the UI.
+
+#[tauri::command(async)]
+pub fn keychain_set_token(forge: String, account: String, token: String) -> Result<(), String> {
+    put(&forge, &account, token)
+}
+
+#[tauri::command(async)]
 pub fn keychain_get_token(forge: String, account: String) -> Result<Option<String>, String> {
     get_token(&forge, &account)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn keychain_delete_token(forge: String, account: String) -> Result<(), String> {
-    let service = service_id(&forge).ok_or_else(|| format!("unknown forge: {forge}"))?;
-    delete(service, &account).map_err(|e| e.to_string())?;
-    TOKENS.store(service, &account, None);
-    Ok(())
+    check_forge(&forge)?;
+    TOKENS.update(|bundle| bundle::remove_token(bundle, &forge, &account))
 }
 
 // ── Backend read path (polling) ─────────────────────────────────
 
 /// Resolves a token for an already-migrated config. Blocking on the first
-/// call per item: the Keychain read can show a modal authorization prompt (a
-/// denied item, or every launch of an unsigned/ad-hoc dev build), so callers
-/// on the async poll loop must run this via
-/// `tauri::async_runtime::spawn_blocking` rather than calling it inline. Later
-/// calls are served from memory.
+/// call: the Keychain read can show a modal authorization prompt (a denied
+/// item, or every launch of an unsigned/ad-hoc dev build), so callers on the
+/// async poll loop must run this via `tauri::async_runtime::spawn_blocking`
+/// rather than calling it inline. Later calls are served from memory.
 pub(crate) fn get_token(forge: &str, account: &str) -> TokenRead {
-    let service = service_id(forge).ok_or_else(|| format!("unknown forge: {forge}"))?;
-    TOKENS.get_or_load(service, account, || {
-        crate::debug_log::info("keychain", &format!("reading {forge} token from Keychain"));
-        get(service, account).map_err(|e| e.to_string())
-    })
+    check_forge(forge)?;
+    TOKENS.get(forge, account)
 }
 
 // ── Startup migration ────────────────────────────────────────────
 
-/// Move a plaintext token still embedded in `settings.json` (written by a
-/// version predating the Keychain migration) into the Keychain, and rewrite
-/// the stored config without it. Runs once per launch, in `setup()`, before
-/// any webview loads — a frontend-side migration would race between the
-/// settings and main webviews, which both call `initializeConnections()`.
+/// Bring the stored tokens up to the current layout. Runs once per launch, in
+/// `setup()`, before any webview loads: a frontend-side migration would race
+/// between the settings and main webviews, which both call
+/// `initializeConnections()`, and the poll loop must not read the combined
+/// item before the old tokens are in it.
 ///
-/// Idempotent: the trigger is "a `token` key is present in the blob". After
-/// a successful migration there is none, so later launches are a no-op.
+/// Every step is idempotent and leaves its source in place when something
+/// fails, so it simply runs again on the next launch.
 pub fn init(app: &tauri::App) {
-    migrate(app, "github-config", "github", |_| {
+    migrate_plaintext(app, "github-config", "github", |_| {
         Some("github.com".to_string())
     });
-    migrate(app, "gitlab-config", "gitlab", |config| {
+    migrate_plaintext(app, "gitlab-config", "gitlab", |config| {
         config
             .get("baseUrl")
             .and_then(Value::as_str)
             .and_then(host_from_url)
     });
+    migrate_legacy_items(app);
 }
 
-fn migrate(app: &tauri::App, key: &str, forge: &str, host_of: impl Fn(&Value) -> Option<String>) {
-    let Some(service) = service_id(forge) else {
-        return;
-    };
+/// Move a plaintext token still embedded in `settings.json` (written by a
+/// version predating the Keychain migration) into the Keychain, and rewrite
+/// the stored config without it. The trigger is "a `token` key is present in
+/// the blob", so after a successful migration later launches are a no-op.
+fn migrate_plaintext(
+    app: &tauri::App,
+    key: &str,
+    forge: &str,
+    host_of: impl Fn(&Value) -> Option<String>,
+) {
     let Ok(store) = app.store("settings.json") else {
         return;
     };
@@ -174,14 +173,13 @@ fn migrate(app: &tauri::App, key: &str, forge: &str, host_of: impl Fn(&Value) ->
     // Never remove the token from settings.json unless the Keychain write
     // actually succeeded — losing a credential is worse than leaving the
     // interim plaintext copy around for one more launch.
-    if let Err(e) = set(service, &account, &token) {
+    if let Err(e) = put(forge, &account, token) {
         crate::debug_log::error(
             "keychain",
             &format!("migration: failed to store {forge} token in Keychain: {e}"),
         );
         return;
     }
-    TOKENS.store(service, &account, Some(token));
 
     store.set(key, rewritten);
     if let Err(e) = store.save() {
@@ -189,6 +187,61 @@ fn migrate(app: &tauri::App, key: &str, forge: &str, host_of: impl Fn(&Value) ->
             "keychain",
             &format!("migration: failed to save settings.json after migrating {forge}: {e}"),
         );
+    }
+}
+
+/// Move the tokens of the old per-forge items into the combined item.
+fn migrate_legacy_items(app: &tauri::App) {
+    let Ok(store) = app.store("settings.json") else {
+        return;
+    };
+    let items = legacy::items(
+        store.get("github-config").as_ref(),
+        store.get("gitlab-config").as_ref(),
+    );
+
+    let result = legacy::migrate(
+        &items,
+        |item| {
+            get_legacy(item.service, &item.account)
+                .inspect_err(|e| {
+                    crate::debug_log::error(
+                        "keychain",
+                        &format!("migration: cannot read the old {} item: {e}", item.forge),
+                    );
+                })
+                .ok()
+                .flatten()
+        },
+        |tokens| {
+            TOKENS.update(|bundle| {
+                for (item, token) in tokens {
+                    bundle::set_token_if_absent(bundle, item.forge, &item.account, token.clone());
+                }
+            })
+        },
+        |item| {
+            if let Err(e) = delete_item(item.service, &item.account) {
+                crate::debug_log::error(
+                    "keychain",
+                    &format!(
+                        "migration: failed to remove the old {} item: {e}",
+                        item.forge
+                    ),
+                );
+            }
+        },
+    );
+    match result {
+        Ok(0) => {}
+        Ok(count) => crate::debug_log::info(
+            "keychain",
+            &format!("migrated {count} token(s) into the combined item"),
+        ),
+        Err(e) => crate::debug_log::error(
+            "keychain",
+            &format!("migration of the old items failed: {e}"),
+        ),
     }
 }
 
@@ -239,7 +292,6 @@ fn host_from_url(base_url: &str) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::cell::Cell;
 
     fn github_host(_: &Value) -> Option<String> {
         Some("github.com".to_string())
@@ -253,19 +305,13 @@ mod tests {
     }
 
     #[test]
-    fn service_id_allows_only_the_two_known_forges() {
-        assert_eq!(
-            service_id("github"),
-            Some("com.beacon.notifications.github")
-        );
-        assert_eq!(
-            service_id("gitlab"),
-            Some("com.beacon.notifications.gitlab")
-        );
-        assert_eq!(service_id(""), None);
-        assert_eq!(service_id("Github"), None);
-        assert_eq!(service_id("../other"), None);
-        assert_eq!(service_id("com.apple.something"), None);
+    fn check_forge_allows_only_the_two_known_forges() {
+        assert_eq!(check_forge("github"), Ok(()));
+        assert_eq!(check_forge("gitlab"), Ok(()));
+        assert!(check_forge("").is_err());
+        assert!(check_forge("Github").is_err());
+        assert!(check_forge("../other").is_err());
+        assert!(check_forge("com.apple.something").is_err());
     }
 
     #[test]
@@ -344,114 +390,27 @@ mod tests {
         );
     }
 
-    fn loaded(value: &str) -> TokenRead {
-        Ok(Some(value.to_string()))
-    }
-
-    #[test]
-    fn cache_reads_each_item_once() {
-        let cache = TokenCache::default();
-        let calls = Cell::new(0);
-        let load = || {
-            calls.set(calls.get() + 1);
-            loaded("ghp_abc")
-        };
-
-        assert_eq!(cache.get_or_load("svc", "acc", load), loaded("ghp_abc"));
-        assert_eq!(cache.get_or_load("svc", "acc", load), loaded("ghp_abc"));
-        assert_eq!(calls.get(), 1);
-    }
-
-    #[test]
-    fn cache_keeps_a_missing_token_and_a_failed_read() {
-        let cache = TokenCache::default();
-        let calls = Cell::new(0);
-
-        for _ in 0..2 {
-            let missing = cache.get_or_load("svc", "none", || {
-                calls.set(calls.get() + 1);
-                Ok(None)
-            });
-            assert_eq!(missing, Ok(None));
-            let failed = cache.get_or_load("svc", "denied", || {
-                calls.set(calls.get() + 1);
-                Err("denied".to_string())
-            });
-            assert_eq!(failed, Err("denied".to_string()));
-        }
-        assert_eq!(calls.get(), 2);
-    }
-
-    #[test]
-    fn cache_separates_items_by_service_and_account() {
-        let cache = TokenCache::default();
-
-        assert_eq!(
-            cache.get_or_load("github", "a", || loaded("one")),
-            loaded("one")
-        );
-        assert_eq!(
-            cache.get_or_load("github", "b", || loaded("two")),
-            loaded("two")
-        );
-        assert_eq!(
-            cache.get_or_load("gitlab", "a", || loaded("three")),
-            loaded("three")
-        );
-    }
-
-    #[test]
-    fn cache_does_not_block_other_items_while_one_is_loading() {
-        let cache = TokenCache::default();
-
-        let outer = cache.get_or_load("svc", "slow", || {
-            // A save for another item arrives while this read waits on a dialog.
-            cache.store("svc", "other", Some("saved".to_string()));
-            loaded("slow-token")
-        });
-
-        assert_eq!(outer, loaded("slow-token"));
-        let other = cache.get_or_load("svc", "other", || panic!("must not read the Keychain"));
-        assert_eq!(other, loaded("saved"));
-    }
-
-    #[test]
-    fn cache_store_replaces_the_value_without_a_read() {
-        let cache = TokenCache::default();
-        let _ = cache.get_or_load("svc", "acc", || Err("denied".to_string()));
-
-        cache.store("svc", "acc", Some("fresh".to_string()));
-        let after_set = cache.get_or_load("svc", "acc", || panic!("must not read the Keychain"));
-        assert_eq!(after_set, loaded("fresh"));
-
-        cache.store("svc", "acc", None);
-        let after_delete = cache.get_or_load("svc", "acc", || panic!("must not read the Keychain"));
-        assert_eq!(after_delete, Ok(None));
-    }
-
     // Round-trip against the real Keychain. Ignored by default: the test
     // binary is ad-hoc signed and its cdhash changes on every build, so a
     // real Keychain access raises an interactive authorization dialog and
     // would hang CI. Run manually with `cargo test -- --ignored keychain`.
     #[test]
     #[ignore]
-    fn set_get_delete_round_trip_against_the_real_keychain() {
+    fn bundle_round_trip_against_the_real_keychain() {
         let service = format!("com.beacon.notifications.test-{}", std::process::id());
         let account = "roundtrip-test";
+        let mut stored = Bundle::new();
+        bundle::set_token(&mut stored, "github", "octocat@github.com", "secret".into());
 
-        set(&service, account, "secret-value").unwrap();
-        assert_eq!(
-            get(&service, account).unwrap(),
-            Some("secret-value".to_string())
-        );
+        assert_eq!(load_item(&service, account), Ok(Bundle::new()));
+        persist_item(&service, account, &stored).unwrap();
+        assert_eq!(load_item(&service, account), Ok(stored.clone()));
 
-        set(&service, account, "updated-value").unwrap();
-        assert_eq!(
-            get(&service, account).unwrap(),
-            Some("updated-value".to_string())
-        );
+        bundle::set_token(&mut stored, "gitlab", "me@gitlab.com", "updated".into());
+        persist_item(&service, account, &stored).unwrap();
+        assert_eq!(load_item(&service, account), Ok(stored));
 
-        delete(&service, account).unwrap();
-        assert_eq!(get(&service, account).unwrap(), None);
+        delete_item(&service, account).unwrap();
+        assert_eq!(load_item(&service, account), Ok(Bundle::new()));
     }
 }
