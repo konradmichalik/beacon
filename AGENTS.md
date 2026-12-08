@@ -17,7 +17,7 @@ Beacon is a macOS menu bar app that provides a unified notification hub for GitH
   - `lib.rs`: app setup, Tauri commands, tray icon rendering, NSPanel subclass, global shortcuts
   - `polling.rs`: polling loop for GitHub notifications and GitLab todos
   - `tray.rs`: tray click handling and window positioning
-  - `keychain.rs`: forge tokens in the macOS Keychain
+  - `keychain.rs`: forge tokens in the macOS Keychain, read once per item and launch and then served from memory (a failed read is kept until the next save)
   - `export.rs`: opt-in `data.json` export (atomic write, `0600`)
   - `deep_link.rs`: `beacon://show` and `beacon://toggle` handling, the scheme is declared in `tauri.conf.json` and only registered in a bundled build (`tauri:test`)
   - `debug_log.rs`: optional file logging with rotation
