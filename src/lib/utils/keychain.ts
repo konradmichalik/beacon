@@ -45,6 +45,19 @@ export async function unlockKeychain(): Promise<void> {
   await callKeychain('keychain_unlock', {});
 }
 
+/** Whether the token lives in an item of the macOS `security` tool. */
+export async function usesSecurityTool(): Promise<boolean> {
+  if (!isTauri()) return false;
+  return callKeychain<boolean>('keychain_uses_security_tool', {});
+}
+
+/** Moves the token to the `security` tool or back to the app's own Keychain
+ * item. Reading the old item is the click's job, so macOS may ask once. */
+export async function setSecurityTool(enabled: boolean): Promise<void> {
+  if (!isTauri()) return;
+  await callKeychain('keychain_set_backend', { useSecurityTool: enabled });
+}
+
 /** Tells the other windows that a connection was added or unlocked, so the
  * popup starts polling without a restart. No-op outside Tauri. */
 export async function announceConnectionsChanged(): Promise<void> {

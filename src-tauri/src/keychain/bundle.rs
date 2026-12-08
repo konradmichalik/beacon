@@ -152,6 +152,22 @@ where
         }
     }
 
+    /// Runs `change` with the state locked, so no read or save lands between
+    /// its steps, and takes the bundle it returns as the current content. It
+    /// gets the cached bundle, which is newer than a stored item that a failed
+    /// rebind left missing. For moving the item to another backend.
+    pub(super) fn switch(
+        &self,
+        change: impl FnOnce(Option<Bundle>) -> BundleRead,
+    ) -> Result<(), String> {
+        let mut state = locked(&self.state);
+        let cached = state.as_ref().and_then(|read| read.as_ref().ok()).cloned();
+        let bundle = change(cached)?;
+        *state = Some(Ok(bundle));
+        self.unsaved.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Keeps `error` as the outcome of the next reads, for tokens that exist
     /// but could not be reached (an old item that needs its dialog).
     pub(super) fn refuse(&self, error: &str) {
@@ -431,6 +447,28 @@ mod tests {
         assert_eq!(unloaded.rebind(|| panic!("must not remove")), Ok(()));
         assert!(unloaded.get("github", "a").is_ok());
         assert_eq!(unloaded.rebind(|| panic!("must not remove")), Ok(()));
+    }
+
+    #[test]
+    fn switch_takes_the_returned_bundle_and_clears_a_failure() {
+        let store = TokenStore::new(|_| Err("denied".to_string()), |_| Ok(()));
+        assert!(store.get("github", "a").is_err());
+
+        let result = store.switch(|_| Ok(bundle(&[("github", "a", "ghp")])));
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(store.get("github", "a"), found("ghp"));
+    }
+
+    #[test]
+    fn switch_keeps_the_state_when_the_change_fails() {
+        let store = TokenStore::new(|_| Ok(bundle(&[("github", "a", "ghp")])), |_| Ok(()));
+        assert!(store.get("github", "a").is_ok());
+
+        let result = store.switch(|_| Err("no".to_string()));
+
+        assert_eq!(result, Err("no".to_string()));
+        assert_eq!(store.get("github", "a"), found("ghp"));
     }
 
     #[test]
