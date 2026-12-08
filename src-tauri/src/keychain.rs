@@ -20,6 +20,9 @@ use tauri_plugin_store::StoreExt;
 const SERVICE: &str = "com.beacon.notifications";
 const ITEM_ACCOUNT: &str = "tokens";
 
+/// settings.json key of the app version whose build last re-created the item.
+const BOUND_VERSION_KEY: &str = "keychain-bound-version";
+
 /// `errSecInteractionNotAllowed` (SecBase.h): a read that would have shown the
 /// authorization dialog while user interaction is switched off.
 const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
@@ -166,6 +169,7 @@ pub fn keychain_unlock(app: tauri::AppHandle) -> Result<(), String> {
     };
     match result {
         Ok(()) => {
+            rebind_to_running_build(&app);
             let _ = app.emit("connections:changed", ());
             Ok(())
         }
@@ -173,6 +177,36 @@ pub fn keychain_unlock(app: tauri::AppHandle) -> Result<(), String> {
             TOKENS.refuse(LOCKED);
             Err(e)
         }
+    }
+}
+
+/// After an update the item still names the previous build, and a plain
+/// "Allow" would ask again on every launch. The first unlock of a new version
+/// re-creates the item, which makes the running build its owner. The version is
+/// only recorded once that worked. A failed re-add is written back by the
+/// next read or update, the tokens stay in memory until then.
+fn rebind_to_running_build(app: &tauri::AppHandle) {
+    let Ok(store) = app.store("settings.json") else {
+        return;
+    };
+    let version = app.package_info().version.to_string();
+    if store
+        .get(BOUND_VERSION_KEY)
+        .as_ref()
+        .and_then(Value::as_str)
+        == Some(version.as_str())
+    {
+        return;
+    }
+
+    let result = TOKENS.rebind(|| delete_item(SERVICE, ITEM_ACCOUNT).map_err(|e| e.to_string()));
+    if let Err(e) = result {
+        crate::debug_log::error("keychain", &format!("rebinding the item failed: {e}"));
+        return;
+    }
+    store.set(BOUND_VERSION_KEY, version);
+    if let Err(e) = store.save() {
+        crate::debug_log::error("keychain", &format!("saving the bound version failed: {e}"));
     }
 }
 
