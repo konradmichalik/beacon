@@ -57,7 +57,9 @@ On first launch, open **Settings** via the gear icon or the tray context menu an
 > [!NOTE]
 > Tokens are stored in the macOS Keychain, not in a plain file. Nothing is sent to any server other than GitHub and GitLab.
 > [!TIP]
-> The first time Beacon reads or writes a token, macOS shows a one-time "Beacon wants to use your confidential information stored in Keychain" prompt. Choose **Always Allow**. A signed release build only asks again after a signing-identity change; an unsigned local dev build asks on every launch, since its signature changes with every build — see [`CLAUDE.md`](./CLAUDE.md) if that's you.
+> Releases are ad-hoc signed, so macOS treats every update as a new app and asks once for access to the Keychain item. Beacon never raises that dialog on its own: after an update the connection shows "Keychain locked" in Settings, and the dialog appears when you click **Unlock**. Choose **Allow** or **Always Allow**, either keeps the following launches silent. An unsigned local dev build asks on every launch, since its signature changes with every build, see [`CLAUDE.md`](./CLAUDE.md) if that's you.
+>
+> To avoid the prompt after updates altogether, turn on **Store the token via the macOS security tool** in Settings → Preferences. The trade-off: any app running under your user account can then read the token without asking, so use a token with minimal rights.
 
 ## 💎 Credits
 
