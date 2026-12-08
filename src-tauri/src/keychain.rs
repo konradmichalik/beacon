@@ -4,7 +4,56 @@ use security_framework::passwords::{
 };
 use security_framework_sys::base::{errSecItemNotFound, errSecParam};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use tauri_plugin_store::StoreExt;
+
+type TokenRead = Result<Option<String>, String>;
+type Slot = Arc<Mutex<Option<TokenRead>>>;
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// In-memory copy of what the Keychain returned, so the poll loop and the
+/// frontend never trigger more than one read per item and launch. Every read
+/// is a chance for an authorization dialog (see `get_token`). Each item has its
+/// own slot, held during its read: a second caller for the same item waits for
+/// the first instead of raising a second dialog, while other items, and the
+/// synchronous Tauri commands on the main thread, are not held up by it.
+///
+/// A failed read is kept as well and only replaced by `store`, so a denied
+/// prompt does not come back on every poll.
+#[derive(Default)]
+struct TokenCache(Mutex<HashMap<(String, String), Slot>>);
+
+impl TokenCache {
+    fn slot(&self, service: &str, account: &str) -> Slot {
+        let mut slots = locked(&self.0);
+        slots
+            .entry((service.to_string(), account.to_string()))
+            .or_default()
+            .clone()
+    }
+
+    fn get_or_load(
+        &self,
+        service: &str,
+        account: &str,
+        load: impl FnOnce() -> TokenRead,
+    ) -> TokenRead {
+        let slot = self.slot(service, account);
+        let mut value = locked(&slot);
+        value.get_or_insert_with(load).clone()
+    }
+
+    fn store(&self, service: &str, account: &str, token: Option<String>) {
+        let slot = self.slot(service, account);
+        *locked(&slot) = Some(Ok(token));
+    }
+}
+
+static TOKENS: LazyLock<TokenCache> = LazyLock::new(TokenCache::default);
 
 /// Only these two forge identifiers may reach the Keychain. Without this
 /// allowlist a compromised or XSS'd webview could pass an attacker-chosen
@@ -52,31 +101,38 @@ fn delete(service: &str, account: &str) -> Result<(), SecError> {
 #[tauri::command]
 pub fn keychain_set_token(forge: String, account: String, token: String) -> Result<(), String> {
     let service = service_id(&forge).ok_or_else(|| format!("unknown forge: {forge}"))?;
-    set(service, &account, &token).map_err(|e| e.to_string())
+    set(service, &account, &token).map_err(|e| e.to_string())?;
+    TOKENS.store(service, &account, Some(token));
+    Ok(())
 }
 
 #[tauri::command]
 pub fn keychain_get_token(forge: String, account: String) -> Result<Option<String>, String> {
-    let service = service_id(&forge).ok_or_else(|| format!("unknown forge: {forge}"))?;
-    get(service, &account).map_err(|e| e.to_string())
+    get_token(&forge, &account)
 }
 
 #[tauri::command]
 pub fn keychain_delete_token(forge: String, account: String) -> Result<(), String> {
     let service = service_id(&forge).ok_or_else(|| format!("unknown forge: {forge}"))?;
-    delete(service, &account).map_err(|e| e.to_string())
+    delete(service, &account).map_err(|e| e.to_string())?;
+    TOKENS.store(service, &account, None);
+    Ok(())
 }
 
 // ── Backend read path (polling) ─────────────────────────────────
 
-/// Resolves a token for an already-migrated config. Blocking: a Keychain
-/// read can show a modal authorization prompt (a denied item, or every
-/// launch of an unsigned/ad-hoc dev build), so callers on the async poll
-/// loop must run this via `tauri::async_runtime::spawn_blocking` rather than
-/// calling it inline.
-pub(crate) fn get_token(forge: &str, account: &str) -> Result<Option<String>, String> {
+/// Resolves a token for an already-migrated config. Blocking on the first
+/// call per item: the Keychain read can show a modal authorization prompt (a
+/// denied item, or every launch of an unsigned/ad-hoc dev build), so callers
+/// on the async poll loop must run this via
+/// `tauri::async_runtime::spawn_blocking` rather than calling it inline. Later
+/// calls are served from memory.
+pub(crate) fn get_token(forge: &str, account: &str) -> TokenRead {
     let service = service_id(forge).ok_or_else(|| format!("unknown forge: {forge}"))?;
-    get(service, account).map_err(|e| e.to_string())
+    TOKENS.get_or_load(service, account, || {
+        crate::debug_log::info("keychain", &format!("reading {forge} token from Keychain"));
+        get(service, account).map_err(|e| e.to_string())
+    })
 }
 
 // ── Startup migration ────────────────────────────────────────────
@@ -125,6 +181,7 @@ fn migrate(app: &tauri::App, key: &str, forge: &str, host_of: impl Fn(&Value) ->
         );
         return;
     }
+    TOKENS.store(service, &account, Some(token));
 
     store.set(key, rewritten);
     if let Err(e) = store.save() {
@@ -182,6 +239,7 @@ fn host_from_url(base_url: &str) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::cell::Cell;
 
     fn github_host(_: &Value) -> Option<String> {
         Some("github.com".to_string())
@@ -284,6 +342,91 @@ mod tests {
             host_from_url("https://gitlab.example.com:8080"),
             host_from_url("https://gitlab.example.com:9090")
         );
+    }
+
+    fn loaded(value: &str) -> TokenRead {
+        Ok(Some(value.to_string()))
+    }
+
+    #[test]
+    fn cache_reads_each_item_once() {
+        let cache = TokenCache::default();
+        let calls = Cell::new(0);
+        let load = || {
+            calls.set(calls.get() + 1);
+            loaded("ghp_abc")
+        };
+
+        assert_eq!(cache.get_or_load("svc", "acc", load), loaded("ghp_abc"));
+        assert_eq!(cache.get_or_load("svc", "acc", load), loaded("ghp_abc"));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn cache_keeps_a_missing_token_and_a_failed_read() {
+        let cache = TokenCache::default();
+        let calls = Cell::new(0);
+
+        for _ in 0..2 {
+            let missing = cache.get_or_load("svc", "none", || {
+                calls.set(calls.get() + 1);
+                Ok(None)
+            });
+            assert_eq!(missing, Ok(None));
+            let failed = cache.get_or_load("svc", "denied", || {
+                calls.set(calls.get() + 1);
+                Err("denied".to_string())
+            });
+            assert_eq!(failed, Err("denied".to_string()));
+        }
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn cache_separates_items_by_service_and_account() {
+        let cache = TokenCache::default();
+
+        assert_eq!(
+            cache.get_or_load("github", "a", || loaded("one")),
+            loaded("one")
+        );
+        assert_eq!(
+            cache.get_or_load("github", "b", || loaded("two")),
+            loaded("two")
+        );
+        assert_eq!(
+            cache.get_or_load("gitlab", "a", || loaded("three")),
+            loaded("three")
+        );
+    }
+
+    #[test]
+    fn cache_does_not_block_other_items_while_one_is_loading() {
+        let cache = TokenCache::default();
+
+        let outer = cache.get_or_load("svc", "slow", || {
+            // A save for another item arrives while this read waits on a dialog.
+            cache.store("svc", "other", Some("saved".to_string()));
+            loaded("slow-token")
+        });
+
+        assert_eq!(outer, loaded("slow-token"));
+        let other = cache.get_or_load("svc", "other", || panic!("must not read the Keychain"));
+        assert_eq!(other, loaded("saved"));
+    }
+
+    #[test]
+    fn cache_store_replaces_the_value_without_a_read() {
+        let cache = TokenCache::default();
+        let _ = cache.get_or_load("svc", "acc", || Err("denied".to_string()));
+
+        cache.store("svc", "acc", Some("fresh".to_string()));
+        let after_set = cache.get_or_load("svc", "acc", || panic!("must not read the Keychain"));
+        assert_eq!(after_set, loaded("fresh"));
+
+        cache.store("svc", "acc", None);
+        let after_delete = cache.get_or_load("svc", "acc", || panic!("must not read the Keychain"));
+        assert_eq!(after_delete, Ok(None));
     }
 
     // Round-trip against the real Keychain. Ignored by default: the test
