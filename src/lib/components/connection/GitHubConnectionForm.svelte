@@ -7,6 +7,7 @@
     connectionsState,
     connectGitHubWithPAT,
     disconnectService,
+    unlockConnections,
     getGitHubConfig
   } from '$lib/stores/connections.svelte';
   import { platformStatusState } from '$lib/stores/platform-status.svelte';
@@ -28,6 +29,15 @@
     }
   }
 
+  async function handleUnlock(): Promise<void> {
+    isSubmitting = true;
+    try {
+      await unlockConnections();
+    } finally {
+      isSubmitting = false;
+    }
+  }
+
   async function openTokenPage(): Promise<void> {
     const url =
       'https://github.com/settings/tokens/new?description=Beacon&scopes=notifications,read:user';
@@ -45,12 +55,14 @@
   icon={GitHubIcon}
   username={getGitHubConfig()?.username}
   connected={status === 'connected'}
+  locked={status === 'locked'}
   error={connectionsState.github.error}
   platformStatus={platformStatusState.github}
   {isSubmitting}
   canSubmit={token.trim() !== ''}
   onConnect={handleConnect}
   onDisconnect={() => disconnectService('github')}
+  onUnlock={handleUnlock}
 >
   <TextField
     label="Personal access token"

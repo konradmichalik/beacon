@@ -57,6 +57,7 @@
   onMount(() => {
     let unlistenNotifications: (() => void) | undefined;
     let unlistenSettings: (() => void) | undefined;
+    let unlistenKeychain: (() => void) | undefined;
     let unlistenMuteRules: (() => void) | undefined;
     let unlistenPlatformStatus: (() => void) | undefined;
     let stopExportEffect: (() => void) | undefined;
@@ -113,6 +114,17 @@
           }
         });
         unlistenSettings = await listenForExternalSettingsChanges();
+        // The unlock happens in whichever window shows the card. Polling only
+        // starts for connected services, so a launch that found them all locked
+        // has to start it now.
+        const { listen } = await import('@tauri-apps/api/event');
+        unlistenKeychain = await listen('keychain:unlocked', async () => {
+          await initializeConnections();
+          if (!hasAnyServiceConfigured()) return;
+          startPolling();
+          startPRPolling();
+          if (settingsState.enableIssues) startIssuePolling();
+        });
         setDebugLogChangeCallback((enabled) => {
           if (enabled) {
             startConsoleCapture();
@@ -193,6 +205,7 @@
       stopIssuePolling();
       unlistenNotifications?.();
       unlistenSettings?.();
+      unlistenKeychain?.();
       unlistenMuteRules?.();
       unlistenPlatformStatus?.();
       unlistenPopupShown?.();

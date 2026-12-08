@@ -6,6 +6,7 @@
     connectionsState,
     connectGitLabWithPAT,
     disconnectService,
+    unlockConnections,
     getGitLabConfig
   } from '$lib/stores/connections.svelte';
   import { platformStatusState } from '$lib/stores/platform-status.svelte';
@@ -47,6 +48,15 @@
     }
   }
 
+  async function handleUnlock(): Promise<void> {
+    isSubmitting = true;
+    try {
+      await unlockConnections();
+    } finally {
+      isSubmitting = false;
+    }
+  }
+
   async function openTokenPage(): Promise<void> {
     const base = baseUrl.trim().replace(/\/$/, '');
     const url = `${base}/-/user_settings/personal_access_tokens?name=Beacon&scopes=api`;
@@ -64,12 +74,14 @@
   icon={Gitlab}
   username={getGitLabConfig()?.username}
   connected={status === 'connected'}
+  locked={status === 'locked'}
   error={connectionsState.gitlab.error}
   platformStatus={isGitLabCom ? platformStatusState.gitlab : null}
   {isSubmitting}
   canSubmit={token.trim() !== '' && baseUrl.trim() !== ''}
   onConnect={handleConnect}
   onDisconnect={() => disconnectService('gitlab')}
+  onUnlock={handleUnlock}
 >
   <TextField
     label="Instance URL"

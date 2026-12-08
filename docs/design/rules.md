@@ -146,13 +146,14 @@ One row component for notifications, pull requests and issues.
 
 ## States
 
-| State                | Treatment                                                                                                                                                                         |
-| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Loading (first load) | Skeleton rows in the row layout, count pills as pulse placeholders                                                                                                                |
-| All clear            | The party popper in an 80px `--ds-surface-sunken` circle, "All clear" and one sentence ("No unread notifications.", "No open pull requests.", "No open issues."). Keep the popper |
-| Not connected        | 64px `--ds-background-selected` tile with the beacon mark, "Connect GitHub or GitLab", one sentence, one primary button "Open Settings". No filter bar, no counts                 |
-| Hidden items         | "N hidden, muted or snoozed" as a link to the mute rules                                                                                                                          |
-| Connection error     | On the service's card in Settings, in `--ds-text-danger` with an icon                                                                                                             |
+| State                | Treatment                                                                                                                                                                            |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Loading (first load) | Skeleton rows in the row layout, count pills as pulse placeholders                                                                                                                   |
+| All clear            | The party popper in an 80px `--ds-surface-sunken` circle, "All clear" and one sentence ("No unread notifications.", "No open pull requests.", "No open issues."). Keep the popper    |
+| Not connected        | 64px `--ds-background-selected` tile with the beacon mark, "Connect GitHub or GitLab", one sentence, one primary button "Open Settings". No filter bar, no counts                    |
+| Hidden items         | "N hidden, muted or snoozed" as a link to the mute rules                                                                                                                             |
+| Connection error     | On the service's card in Settings, in `--ds-text-danger` with an icon                                                                                                                |
+| Keychain locked      | On the service's card in Settings, in `--ds-text-warning` with a lock icon and one primary button "Unlock". Only a click (that one, a save, a disconnect) may raise the macOS dialog |
 
 ## Settings window
 

@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Component, Snippet } from 'svelte';
-  import { X, Loader2 } from '@lucide/svelte';
+  import { X, Loader2, Lock } from '@lucide/svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import type { PlatformStatus } from '$lib/types';
 
@@ -9,24 +9,28 @@
     icon,
     username,
     connected,
+    locked,
     error,
     platformStatus,
     isSubmitting,
     canSubmit,
     onConnect,
     onDisconnect,
+    onUnlock,
     children
   }: {
     name: string;
     icon: Component<{ size?: number }>;
     username?: string;
     connected: boolean;
+    locked: boolean;
     error: string | null;
     platformStatus: PlatformStatus | null;
     isSubmitting: boolean;
     canSubmit: boolean;
     onConnect: () => void;
     onDisconnect: () => void;
+    onUnlock: () => void;
     children: Snippet;
   } = $props();
 
@@ -49,10 +53,16 @@
     <div class="min-w-0 flex-1">
       <div class="text-[13px] font-semibold text-foreground">{name}</div>
       <p class="text-xs text-subtlest">
-        {connected ? (username ? `Signed in as @${username}` : 'Connected') : 'Not connected'}
+        {#if connected}
+          {username ? `Signed in as @${username}` : 'Connected'}
+        {:else if locked}
+          Keychain locked
+        {:else}
+          Not connected
+        {/if}
       </p>
     </div>
-    {#if connected}
+    {#if connected || locked}
       <Button variant="danger" onclick={onDisconnect}>Disconnect</Button>
     {/if}
   </div>
@@ -75,6 +85,24 @@
         {platformStatus.indicator === 'ok' ? 'All systems operational' : platformStatus.description}
       </div>
     {/if}
+  {:else if locked}
+    <div class="mt-3 flex flex-col gap-2.5">
+      <p role="status" class="flex items-start gap-1.5 text-xs text-warning">
+        <Lock size={12} class="mt-0.5 shrink-0" aria-hidden="true" />
+        {error ??
+          'macOS asks before Beacon may read the token from the Keychain. Nothing is asked until you click Unlock.'}
+      </p>
+      <div class="flex justify-end">
+        <Button variant="primary" onclick={onUnlock} disabled={isSubmitting}>
+          {#if isSubmitting}
+            <Loader2 size={12} class="animate-spin" aria-hidden="true" />
+            <span class="sr-only">Unlocking</span>
+          {:else}
+            Unlock
+          {/if}
+        </Button>
+      </div>
+    </div>
   {:else}
     <div class="mt-3 flex flex-col gap-2.5">
       {@render children()}

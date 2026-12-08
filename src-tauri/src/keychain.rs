@@ -1,14 +1,17 @@
 mod bundle;
 mod legacy;
 
-use bundle::{Bundle, TokenRead, TokenStore};
+use bundle::{Access, Bundle, TokenRead, TokenStore};
 use security_framework::base::Error as SecError;
+use security_framework::os::macos::keychain::SecKeychain;
 use security_framework::passwords::{
     delete_generic_password, get_generic_password, set_generic_password,
 };
 use security_framework_sys::base::errSecItemNotFound;
 use serde_json::Value;
-use std::sync::LazyLock;
+use std::cell::RefCell;
+use std::sync::{LazyLock, Mutex, PoisonError};
+use tauri::Emitter;
 use tauri_plugin_store::StoreExt;
 
 /// One item holds the tokens of both forges, keyed by forge and account. Each
@@ -17,7 +20,15 @@ use tauri_plugin_store::StoreExt;
 const SERVICE: &str = "com.beacon.notifications";
 const ITEM_ACCOUNT: &str = "tokens";
 
-type Tokens = TokenStore<fn() -> Result<Bundle, String>, fn(&Bundle) -> Result<(), String>>;
+/// `errSecInteractionNotAllowed` (SecBase.h): a read that would have shown the
+/// authorization dialog while user interaction is switched off.
+const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
+
+/// What a refused silent read looks like to the frontend. A fixed string,
+/// because Tauri hands command errors over as plain strings.
+const LOCKED: &str = "keychain_locked";
+
+type Tokens = TokenStore<fn(Access) -> Result<Bundle, String>, fn(&Bundle) -> Result<(), String>>;
 
 static TOKENS: LazyLock<Tokens> = LazyLock::new(|| TokenStore::new(load_tokens, persist_tokens));
 
@@ -31,22 +42,45 @@ fn check_forge(forge: &str) -> Result<(), String> {
     }
 }
 
+/// `disable_user_interaction` is a process-wide switch, so every read holds
+/// this lock: a silent read must not make a read the user asked for fail.
+static READ: Mutex<()> = Mutex::new(());
+
+fn read_item(service: &str, account: &str, access: Access) -> Result<Vec<u8>, SecError> {
+    let _serial = READ.lock().unwrap_or_else(PoisonError::into_inner);
+    let _no_dialog = match access {
+        Access::Silent => Some(SecKeychain::disable_user_interaction()?),
+        Access::Interactive => None,
+    };
+    get_generic_password(service, account)
+}
+
+/// The error text a read failure is reported with: `LOCKED` for a silent read
+/// that was refused, the system's own message otherwise.
+fn error_text(code: i32, message: String) -> String {
+    if code == ERR_SEC_INTERACTION_NOT_ALLOWED {
+        LOCKED.to_string()
+    } else {
+        message
+    }
+}
+
 /// Read the combined item. A missing item is an empty bundle; a failed read
-/// (denied prompt, locked keychain) is `Err`, so callers can tell "never
-/// connected" apart from "temporarily unavailable" and an update never
-/// overwrites content it could not read.
+/// (refused silent read, denied prompt, locked keychain) is `Err`, so callers
+/// can tell "never connected" apart from "temporarily unavailable" and an
+/// update never overwrites content it could not read.
 ///
 /// Content that is not a bundle is treated as empty. It cannot be repaired,
 /// and refusing it would leave the user unable to save a token at all.
-fn load_item(service: &str, account: &str) -> Result<Bundle, String> {
+fn load_item(service: &str, account: &str, access: Access) -> Result<Bundle, String> {
     crate::debug_log::info("keychain", "reading token item from Keychain");
-    match get_generic_password(service, account) {
+    match read_item(service, account, access) {
         Ok(bytes) => Ok(bundle::parse(&bytes).unwrap_or_else(|e| {
             crate::debug_log::error("keychain", &format!("{e}, starting with an empty one"));
             Bundle::new()
         })),
         Err(e) if e.code() == errSecItemNotFound => Ok(Bundle::new()),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(error_text(e.code(), e.to_string())),
     }
 }
 
@@ -60,8 +94,8 @@ fn persist_item(service: &str, account: &str, bundle: &Bundle) -> Result<(), Str
     set_generic_password(service, account, &bytes).map_err(|e| e.to_string())
 }
 
-fn load_tokens() -> Result<Bundle, String> {
-    load_item(SERVICE, ITEM_ACCOUNT)
+fn load_tokens(access: Access) -> Result<Bundle, String> {
+    load_item(SERVICE, ITEM_ACCOUNT, access)
 }
 
 fn persist_tokens(bundle: &Bundle) -> Result<(), String> {
@@ -69,8 +103,8 @@ fn persist_tokens(bundle: &Bundle) -> Result<(), String> {
 }
 
 /// Read the token of an old per-forge item. A missing item is `Ok(None)`.
-fn get_legacy(service: &str, account: &str) -> Result<Option<String>, SecError> {
-    match get_generic_password(service, account) {
+fn get_legacy(service: &str, account: &str, access: Access) -> Result<Option<String>, SecError> {
+    match read_item(service, account, access) {
         Ok(bytes) => Ok(String::from_utf8(bytes).ok()),
         Err(e) if e.code() == errSecItemNotFound => Ok(None),
         Err(e) => Err(e),
@@ -90,7 +124,9 @@ fn delete_item(service: &str, account: &str) -> Result<(), SecError> {
 
 fn put(forge: &str, account: &str, token: String) -> Result<(), String> {
     check_forge(forge)?;
-    TOKENS.update(|bundle| bundle::set_token(bundle, forge, account, token))
+    TOKENS.update(Access::Interactive, |bundle| {
+        bundle::set_token(bundle, forge, account, token);
+    })
 }
 
 // ── Tauri commands (frontend-facing) ────────────────────────────
@@ -112,16 +148,40 @@ pub fn keychain_get_token(forge: String, account: String) -> Result<Option<Strin
 #[tauri::command(async)]
 pub fn keychain_delete_token(forge: String, account: String) -> Result<(), String> {
     check_forge(&forge)?;
-    TOKENS.update(|bundle| bundle::remove_token(bundle, &forge, &account))
+    TOKENS.update(Access::Interactive, |bundle| {
+        bundle::remove_token(bundle, &forge, &account);
+    })
+}
+
+/// The user's click on "Unlock". The only place besides a save that may show
+/// the authorization dialog: it moves the tokens of the old per-forge items
+/// into the combined item, which needs their dialogs, and reads the combined
+/// item with the dialog allowed. A refused read stays an error so the
+/// frontend keeps offering the unlock.
+#[tauri::command(async)]
+pub fn keychain_unlock(app: tauri::AppHandle) -> Result<(), String> {
+    let result = match migrate_legacy_items(&app, Access::Interactive) {
+        Some(skipped) => Err(skipped),
+        None => TOKENS.unlock(),
+    };
+    match result {
+        Ok(()) => {
+            let _ = app.emit("keychain:unlocked", ());
+            Ok(())
+        }
+        Err(e) => {
+            TOKENS.refuse(LOCKED);
+            Err(e)
+        }
+    }
 }
 
 // ── Backend read path (polling) ─────────────────────────────────
 
-/// Resolves a token for an already-migrated config. Blocking on the first
-/// call: the Keychain read can show a modal authorization prompt (a denied
-/// item, or every launch of an unsigned/ad-hoc dev build), so callers on the
-/// async poll loop must run this via `tauri::async_runtime::spawn_blocking`
-/// rather than calling it inline. Later calls are served from memory.
+/// Resolves a token without ever showing the authorization dialog: a read
+/// macOS would have asked for fails with `keychain_locked`. Blocking on the
+/// first call, so callers on the async poll loop run this via
+/// `tauri::async_runtime::spawn_blocking`. Later calls are served from memory.
 pub(crate) fn get_token(forge: &str, account: &str) -> TokenRead {
     check_forge(forge)?;
     TOKENS.get(forge, account)
@@ -136,7 +196,8 @@ pub(crate) fn get_token(forge: &str, account: &str) -> TokenRead {
 /// item before the old tokens are in it.
 ///
 /// Every step is idempotent and leaves its source in place when something
-/// fails, so it simply runs again on the next launch.
+/// fails, so it simply runs again on the next launch. The old items are read
+/// without a dialog here: if macOS would ask, they wait for the user's unlock.
 pub fn init(app: &tauri::App) {
     migrate_plaintext(app, "github-config", "github", |_| {
         Some("github.com".to_string())
@@ -147,7 +208,9 @@ pub fn init(app: &tauri::App) {
             .and_then(Value::as_str)
             .and_then(host_from_url)
     });
-    migrate_legacy_items(app);
+    if migrate_legacy_items(app.handle(), Access::Silent).as_deref() == Some(LOCKED) {
+        TOKENS.refuse(LOCKED);
+    }
 }
 
 /// Move a plaintext token still embedded in `settings.json` (written by a
@@ -190,11 +253,14 @@ fn migrate_plaintext(
     }
 }
 
-/// Move the tokens of the old per-forge items into the combined item.
-fn migrate_legacy_items(app: &tauri::App) {
+/// Move the tokens of the old per-forge items into the combined item. Returns
+/// why an item could not be moved (`LOCKED` for a refused silent read), so the
+/// caller keeps offering the unlock instead of reporting a missing token.
+fn migrate_legacy_items(app: &tauri::AppHandle, access: Access) -> Option<String> {
     let Ok(store) = app.store("settings.json") else {
-        return;
+        return None;
     };
+    let skipped = RefCell::new(None);
     let items = legacy::items(
         store.get("github-config").as_ref(),
         store.get("gitlab-config").as_ref(),
@@ -203,18 +269,29 @@ fn migrate_legacy_items(app: &tauri::App) {
     let result = legacy::migrate(
         &items,
         |item| {
-            get_legacy(item.service, &item.account)
+            get_legacy(item.service, &item.account, access)
                 .inspect_err(|e| {
-                    crate::debug_log::error(
+                    let message = error_text(e.code(), e.to_string());
+                    let level = if e.code() == ERR_SEC_INTERACTION_NOT_ALLOWED {
+                        "info"
+                    } else {
+                        "error"
+                    };
+                    skipped.borrow_mut().get_or_insert_with(|| message.clone());
+                    crate::debug_log::write(
+                        level,
                         "keychain",
-                        &format!("migration: cannot read the old {} item: {e}", item.forge),
+                        &format!(
+                            "migration: cannot read the old {} item: {message}",
+                            item.forge
+                        ),
                     );
                 })
                 .ok()
                 .flatten()
         },
         |tokens| {
-            TOKENS.update(|bundle| {
+            TOKENS.update(access, |bundle| {
                 for (item, token) in tokens {
                     bundle::set_token_if_absent(bundle, item.forge, &item.account, token.clone());
                 }
@@ -238,11 +315,15 @@ fn migrate_legacy_items(app: &tauri::App) {
             "keychain",
             &format!("migrated {count} token(s) into the combined item"),
         ),
-        Err(e) => crate::debug_log::error(
-            "keychain",
-            &format!("migration of the old items failed: {e}"),
-        ),
+        Err(e) => {
+            crate::debug_log::error(
+                "keychain",
+                &format!("migration of the old items failed: {e}"),
+            );
+            skipped.borrow_mut().get_or_insert(e);
+        }
     }
+    skipped.into_inner()
 }
 
 /// Pure transform: given the raw JSON blob stored under `github-config` or
@@ -302,6 +383,23 @@ mod tests {
             .get("baseUrl")
             .and_then(Value::as_str)
             .and_then(host_from_url)
+    }
+
+    #[test]
+    fn a_refused_silent_read_is_reported_as_locked() {
+        assert_eq!(
+            error_text(
+                ERR_SEC_INTERACTION_NOT_ALLOWED,
+                "user interaction is not allowed".into()
+            ),
+            LOCKED
+        );
+    }
+
+    #[test]
+    fn other_read_failures_keep_the_system_message() {
+        assert_eq!(error_text(-128, "user canceled".into()), "user canceled");
+        assert_eq!(error_text(-25293, "auth failed".into()), "auth failed");
     }
 
     #[test]
@@ -402,15 +500,27 @@ mod tests {
         let mut stored = Bundle::new();
         bundle::set_token(&mut stored, "github", "octocat@github.com", "secret".into());
 
-        assert_eq!(load_item(&service, account), Ok(Bundle::new()));
+        assert_eq!(
+            load_item(&service, account, Access::Interactive),
+            Ok(Bundle::new())
+        );
         persist_item(&service, account, &stored).unwrap();
-        assert_eq!(load_item(&service, account), Ok(stored.clone()));
+        assert_eq!(
+            load_item(&service, account, Access::Interactive),
+            Ok(stored.clone())
+        );
 
         bundle::set_token(&mut stored, "gitlab", "me@gitlab.com", "updated".into());
         persist_item(&service, account, &stored).unwrap();
-        assert_eq!(load_item(&service, account), Ok(stored));
+        assert_eq!(
+            load_item(&service, account, Access::Interactive),
+            Ok(stored)
+        );
 
         delete_item(&service, account).unwrap();
-        assert_eq!(load_item(&service, account), Ok(Bundle::new()));
+        assert_eq!(
+            load_item(&service, account, Access::Interactive),
+            Ok(Bundle::new())
+        );
     }
 }

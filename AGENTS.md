@@ -17,7 +17,7 @@ Beacon is a macOS menu bar app that provides a unified notification hub for GitH
   - `lib.rs`: app setup, Tauri commands, tray icon rendering, NSPanel subclass, global shortcuts
   - `polling.rs`: polling loop for GitHub notifications and GitLab todos
   - `tray.rs`: tray click handling and window positioning
-  - `keychain.rs`: both forge tokens in one macOS Keychain item (`com.beacon.notifications`, JSON keyed by forge and account), read once per launch and then served from memory (a failed read is kept until the next save). `keychain/bundle.rs` holds the item format and the cache, `keychain/legacy.rs` the migration of the old per-forge items
+  - `keychain.rs`: both forge tokens in one macOS Keychain item (`com.beacon.notifications`, JSON keyed by forge and account), read once per launch and then served from memory (a failed read is kept until the next save). Startup and polling read without the macOS dialog, a refused read surfaces as the `locked` connection state, and only a user action (save, disconnect or the Unlock click, `keychain_unlock`) may show the dialog. `keychain/bundle.rs` holds the item format and the cache, `keychain/legacy.rs` the migration of the old per-forge items
   - `export.rs`: opt-in `data.json` export (atomic write, `0600`)
   - `deep_link.rs`: `beacon://show` and `beacon://toggle` handling, the scheme is declared in `tauri.conf.json` and only registered in a bundled build (`tauri:test`)
   - `debug_log.rs`: optional file logging with rotation
