@@ -45,6 +45,14 @@ export async function unlockKeychain(): Promise<void> {
   await callKeychain('keychain_unlock', {});
 }
 
+/** Tells the other windows that a connection was added or unlocked, so the
+ * popup starts polling without a restart. No-op outside Tauri. */
+export async function announceConnectionsChanged(): Promise<void> {
+  if (!isTauri()) return;
+  const { emit } = await import('@tauri-apps/api/event');
+  await emit('connections:changed');
+}
+
 /** Remove the Keychain item for `forge`/`account`. No-op outside Tauri. */
 export async function deleteToken(forge: Forge, account: string): Promise<void> {
   if (!isTauri()) return;

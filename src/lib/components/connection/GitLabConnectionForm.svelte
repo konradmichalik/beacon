@@ -11,6 +11,7 @@
   } from '$lib/stores/connections.svelte';
   import { platformStatusState } from '$lib/stores/platform-status.svelte';
   import { isTauri } from '$lib/utils/storage';
+  import { announceConnectionsChanged } from '$lib/utils/keychain';
 
   let token = $state('');
   let baseUrl = $state('https://gitlab.com');
@@ -45,6 +46,7 @@
     isSubmitting = false;
     if (connectionsState.gitlab.status === 'connected') {
       token = '';
+      await announceConnectionsChanged();
     }
   }
 

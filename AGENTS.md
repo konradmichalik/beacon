@@ -23,7 +23,7 @@ Beacon is a macOS menu bar app that provides a unified notification hub for GitH
   - `debug_log.rs`: optional file logging with rotation
 - `docs/`: `DEVELOPMENT.md` and `RELEASE.md`, `docs/design/`: design rules and screen designs
 
-Frontend and backend talk through Tauri commands (`invoke(...)`, frontend to backend) and events (`notifications:update`, `notifications:summary`, backend to frontend). Settings, tokens and read state persist in the Tauri store plugin.
+Frontend and backend talk through Tauri commands (`invoke(...)`, frontend to backend) and events (`notifications:update`, `notifications:summary`, backend to frontend, `connections:changed`, settings window or backend to the popup). Settings, tokens and read state persist in the Tauri store plugin.
 
 ## Development commands
 

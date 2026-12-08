@@ -166,7 +166,7 @@ pub fn keychain_unlock(app: tauri::AppHandle) -> Result<(), String> {
     };
     match result {
         Ok(()) => {
-            let _ = app.emit("keychain:unlocked", ());
+            let _ = app.emit("connections:changed", ());
             Ok(())
         }
         Err(e) => {

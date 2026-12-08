@@ -114,11 +114,10 @@
           }
         });
         unlistenSettings = await listenForExternalSettingsChanges();
-        // The unlock happens in whichever window shows the card. Polling only
-        // starts for connected services, so a launch that found them all locked
-        // has to start it now.
+        // A connection is added or unlocked in the Settings window. Polling only
+        // starts for connected services, so it has to start now.
         const { listen } = await import('@tauri-apps/api/event');
-        unlistenKeychain = await listen('keychain:unlocked', async () => {
+        unlistenKeychain = await listen('connections:changed', async () => {
           await initializeConnections();
           if (!hasAnyServiceConfigured()) return;
           startPolling();
