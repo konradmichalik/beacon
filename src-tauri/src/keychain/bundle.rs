@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// forge -> account -> token. Both forges share one Keychain item, so an
@@ -66,6 +67,9 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Only those two, which a user triggers, may read with the dialog allowed.
 pub(super) struct TokenStore<L, P> {
     state: Mutex<Option<BundleRead>>,
+    /// The cached tokens are not in the Keychain: a rebind deleted the item
+    /// and could not add it again. Written back on the next read or update.
+    unsaved: AtomicBool,
     load: L,
     persist: P,
 }
@@ -78,6 +82,7 @@ where
     pub(super) fn new(load: L, persist: P) -> Self {
         Self {
             state: Mutex::new(None),
+            unsaved: AtomicBool::new(false),
             load,
             persist,
         }
@@ -85,6 +90,7 @@ where
 
     pub(super) fn get(&self, forge: &str, account: &str) -> TokenRead {
         let mut state = locked(&self.state);
+        self.write_back(&state);
         match state.get_or_insert_with(|| (self.load)(Access::Silent)) {
             Ok(bundle) => Ok(bundle.get(forge).and_then(|a| a.get(account)).cloned()),
             Err(e) => Err(e.clone()),
@@ -102,6 +108,7 @@ where
         change: impl FnOnce(&mut Bundle),
     ) -> Result<(), String> {
         let mut state = locked(&self.state);
+        self.write_back(&state);
         let current = match state.take() {
             Some(Ok(bundle)) => bundle,
             _ => (self.load)(access).inspect_err(|e| *state = Some(Err(e.clone())))?,
@@ -116,6 +123,33 @@ where
         let result = (self.persist)(&next);
         *state = Some(Ok(if result.is_ok() { next } else { current }));
         result
+    }
+
+    /// Re-creates the item so the running build owns it: delete, then add the
+    /// cached tokens again. The tokens stay in memory throughout, so a failed
+    /// add (retried once) keeps them for this session and the next save writes
+    /// the item again. Nothing to do without tokens: a later save creates the
+    /// item under the running build anyway.
+    pub(super) fn rebind(&self, remove: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let state = locked(&self.state);
+        let Some(Ok(bundle)) = state.as_ref() else {
+            return Ok(());
+        };
+        if bundle.is_empty() {
+            return Ok(());
+        }
+        remove()?;
+        let result = (self.persist)(bundle).or_else(|_| (self.persist)(bundle));
+        self.unsaved.store(result.is_err(), Ordering::Relaxed);
+        result
+    }
+
+    fn write_back(&self, state: &Option<BundleRead>) {
+        if let Some(Ok(bundle)) = state {
+            if self.unsaved.load(Ordering::Relaxed) && (self.persist)(bundle).is_ok() {
+                self.unsaved.store(false, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Keeps `error` as the outcome of the next reads, for tokens that exist
@@ -314,6 +348,89 @@ mod tests {
 
         assert_eq!(result, Err("write failed".to_string()));
         assert_eq!(store.get("github", "octocat@github.com"), found("old"));
+    }
+
+    #[test]
+    fn rebind_removes_the_item_then_writes_the_cached_tokens() {
+        let log = RefCell::new(Vec::new());
+        let store = TokenStore::new(
+            |_| Ok(bundle(&[("github", "a", "ghp")])),
+            |b| {
+                log.borrow_mut().push(format!("add {}", b["github"]["a"]));
+                Ok(())
+            },
+        );
+        assert!(store.get("github", "a").is_ok());
+
+        let result = store.rebind(|| {
+            log.borrow_mut().push("remove".to_string());
+            Ok(())
+        });
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(log.into_inner(), vec!["remove", "add ghp"]);
+    }
+
+    #[test]
+    fn rebind_keeps_the_tokens_when_the_add_fails() {
+        let adds = Cell::new(0);
+        let store = TokenStore::new(
+            |_| Ok(bundle(&[("github", "a", "ghp")])),
+            |_| {
+                adds.set(adds.get() + 1);
+                Err("add failed".to_string())
+            },
+        );
+        assert!(store.get("github", "a").is_ok());
+
+        let result = store.rebind(|| Ok(()));
+
+        assert_eq!(result, Err("add failed".to_string()));
+        assert_eq!(adds.get(), 2);
+        assert_eq!(store.get("github", "a"), found("ghp"));
+    }
+
+    #[test]
+    fn a_failed_rebind_is_written_back_on_the_next_read() {
+        let fail = Cell::new(true);
+        let writes = Cell::new(0);
+        let store = TokenStore::new(
+            |_| Ok(bundle(&[("github", "a", "ghp")])),
+            |_| {
+                if fail.get() {
+                    Err("add failed".to_string())
+                } else {
+                    writes.set(writes.get() + 1);
+                    Ok(())
+                }
+            },
+        );
+        assert!(store.get("github", "a").is_ok());
+        assert!(store.rebind(|| Ok(())).is_err());
+
+        fail.set(false);
+        assert_eq!(store.get("github", "a"), found("ghp"));
+        assert_eq!(store.get("github", "a"), found("ghp"));
+
+        assert_eq!(writes.get(), 1);
+    }
+
+    #[test]
+    fn rebind_writes_nothing_when_the_removal_fails_or_there_is_nothing_to_move() {
+        let store = TokenStore::new(
+            |_| Ok(bundle(&[("github", "a", "ghp")])),
+            |_| panic!("must not write"),
+        );
+        assert!(store.get("github", "a").is_ok());
+        assert_eq!(
+            store.rebind(|| Err("denied".to_string())),
+            Err("denied".to_string())
+        );
+
+        let unloaded = TokenStore::new(|_| Ok(Bundle::new()), |_| panic!("must not write"));
+        assert_eq!(unloaded.rebind(|| panic!("must not remove")), Ok(()));
+        assert!(unloaded.get("github", "a").is_ok());
+        assert_eq!(unloaded.rebind(|| panic!("must not remove")), Ok(()));
     }
 
     #[test]
