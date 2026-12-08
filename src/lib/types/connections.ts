@@ -27,7 +27,8 @@ export type StoredGitLabConnectionConfig = Omit<GitLabConnectionConfig, 'token'>
 
 export type ConnectionConfig = GitHubConnectionConfig | GitLabConnectionConfig;
 
-export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
+/** `locked`: the token is in the Keychain, but macOS would have to ask before Beacon may read it. */
+export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'locked' | 'error';
 
 export interface ServiceState {
   readonly status: ConnectionStatus;

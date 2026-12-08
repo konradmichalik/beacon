@@ -350,9 +350,8 @@ enum TokenReady<C> {
 }
 
 /// Resolves `config.token` from the Keychain. Runs the actual Keychain call
-/// via `spawn_blocking` since it can show a modal authorization prompt
-/// (denied item, or every launch of an unsigned/ad-hoc dev build) and must
-/// not stall the poll loop's async task while that's up.
+/// via `spawn_blocking` so the first read does not stall the poll loop's async
+/// task. It never shows the authorization dialog, a refused read is `Unavailable`.
 async fn resolve_github(config: Option<GitHubConfig>) -> TokenReady<GitHubConfig> {
     let Some(config) = config else {
         return TokenReady::NotConfigured;

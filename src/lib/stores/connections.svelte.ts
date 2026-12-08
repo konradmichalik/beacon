@@ -10,10 +10,21 @@ import type {
 } from '$lib/types';
 import { getStorageItem, setStorageItem, removeStorageItem } from '$lib/utils/storage';
 import { normalizeGitLabBaseUrl } from '$lib/utils/gitlab-url';
-import { buildKeychainAccount, setToken, getToken, deleteToken } from '$lib/utils/keychain';
+import {
+  buildKeychainAccount,
+  setToken,
+  getToken,
+  deleteToken,
+  isKeychainLocked,
+  unlockKeychain,
+  type Forge
+} from '$lib/utils/keychain';
 
 const KEYCHAIN_SAVE_FAILED =
   'Connected, but the token could not be saved to the Keychain — you will need to reconnect after restarting Beacon.';
+
+const KEYCHAIN_UNLOCK_DENIED =
+  'The Keychain was not unlocked. Choose Allow in the macOS dialog to continue.';
 
 // A config read back from `settings.json` before the Keychain migration ran
 // (e.g. the write succeeded but the Keychain write that has to precede it
@@ -208,14 +219,30 @@ export async function disconnectService(service: ServiceId): Promise<void> {
   connectionsState[service] = createInitialServiceState();
 }
 
+const LOCKED = Symbol('keychain locked');
+
+/** The token of a stored config, or `LOCKED` when the Keychain would have to
+ * ask macOS first. Reading never raises that dialog, see `unlockConnections`. */
+async function readStoredToken(
+  forge: Forge,
+  stored: PersistedGitHubConfig | PersistedGitLabConfig
+): Promise<string | null | typeof LOCKED> {
+  if ('token' in stored) return stored.token;
+  try {
+    return await getToken(forge, stored.keychainAccount);
+  } catch (error) {
+    if (isKeychainLocked(error)) return LOCKED;
+    throw error;
+  }
+}
+
 export async function initializeConnections(): Promise<void> {
   const storedGitHub = await getStorageItem<PersistedGitHubConfig>(STORAGE_KEYS.GITHUB_CONFIG);
   if (storedGitHub) {
-    const token =
-      'token' in storedGitHub
-        ? storedGitHub.token
-        : await getToken('github', storedGitHub.keychainAccount);
-    if (token) {
+    const token = await readStoredToken('github', storedGitHub);
+    if (token === LOCKED) {
+      connectionsState.github = { status: 'locked', error: null, lastChecked: null };
+    } else if (token) {
       await connectGitHubWithPAT(token);
     } else {
       connectionsState.github = {
@@ -229,11 +256,10 @@ export async function initializeConnections(): Promise<void> {
 
   const storedGitLab = await getStorageItem<PersistedGitLabConfig>(STORAGE_KEYS.GITLAB_CONFIG);
   if (storedGitLab) {
-    const token =
-      'token' in storedGitLab
-        ? storedGitLab.token
-        : await getToken('gitlab', storedGitLab.keychainAccount);
-    if (token) {
+    const token = await readStoredToken('gitlab', storedGitLab);
+    if (token === LOCKED) {
+      connectionsState.gitlab = { status: 'locked', error: null, lastChecked: null };
+    } else if (token) {
       await connectGitLabWithPAT(token, storedGitLab.baseUrl);
     } else {
       connectionsState.gitlab = {
@@ -244,4 +270,25 @@ export async function initializeConnections(): Promise<void> {
       };
     }
   }
+}
+
+/** The click on "Unlock": the one place the macOS Keychain dialog may appear.
+ * Afterwards the connections start as if the app had just launched. A denied
+ * dialog leaves them locked, so the click can be repeated. */
+export async function unlockConnections(): Promise<void> {
+  try {
+    await unlockKeychain();
+  } catch {
+    for (const service of ['github', 'gitlab'] as const) {
+      if (connectionsState[service].status === 'locked') {
+        connectionsState[service] = {
+          status: 'locked',
+          error: KEYCHAIN_UNLOCK_DENIED,
+          lastChecked: null
+        };
+      }
+    }
+    return;
+  }
+  await initializeConnections();
 }

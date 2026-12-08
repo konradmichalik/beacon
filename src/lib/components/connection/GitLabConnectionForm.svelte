@@ -6,10 +6,12 @@
     connectionsState,
     connectGitLabWithPAT,
     disconnectService,
+    unlockConnections,
     getGitLabConfig
   } from '$lib/stores/connections.svelte';
   import { platformStatusState } from '$lib/stores/platform-status.svelte';
   import { isTauri } from '$lib/utils/storage';
+  import { announceConnectionsChanged } from '$lib/utils/keychain';
 
   let token = $state('');
   let baseUrl = $state('https://gitlab.com');
@@ -44,6 +46,16 @@
     isSubmitting = false;
     if (connectionsState.gitlab.status === 'connected') {
       token = '';
+      await announceConnectionsChanged();
+    }
+  }
+
+  async function handleUnlock(): Promise<void> {
+    isSubmitting = true;
+    try {
+      await unlockConnections();
+    } finally {
+      isSubmitting = false;
     }
   }
 
@@ -64,12 +76,14 @@
   icon={Gitlab}
   username={getGitLabConfig()?.username}
   connected={status === 'connected'}
+  locked={status === 'locked'}
   error={connectionsState.gitlab.error}
   platformStatus={isGitLabCom ? platformStatusState.gitlab : null}
   {isSubmitting}
   canSubmit={token.trim() !== '' && baseUrl.trim() !== ''}
   onConnect={handleConnect}
   onDisconnect={() => disconnectService('gitlab')}
+  onUnlock={handleUnlock}
 >
   <TextField
     label="Instance URL"

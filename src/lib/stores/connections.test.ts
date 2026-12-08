@@ -16,11 +16,13 @@ vi.mock('$lib/utils/storage', () => ({
 const setToken = vi.fn();
 const getToken = vi.fn();
 const deleteToken = vi.fn();
-vi.mock('$lib/utils/keychain', () => ({
-  buildKeychainAccount: (username: string, host: string) => `${username}@${host}`,
+const unlockKeychain = vi.fn();
+vi.mock('$lib/utils/keychain', async (importActual) => ({
+  ...(await importActual<typeof import('$lib/utils/keychain')>()),
   setToken: (...args: unknown[]) => setToken(...args),
   getToken: (...args: unknown[]) => getToken(...args),
-  deleteToken: (...args: unknown[]) => deleteToken(...args)
+  deleteToken: (...args: unknown[]) => deleteToken(...args),
+  unlockKeychain: (...args: unknown[]) => unlockKeychain(...args)
 }));
 
 import {
@@ -28,6 +30,7 @@ import {
   connectGitLabWithPAT,
   disconnectService,
   initializeConnections,
+  unlockConnections,
   connectionsState
 } from './connections.svelte';
 
@@ -39,6 +42,7 @@ beforeEach(() => {
   setToken.mockReset().mockResolvedValue(undefined);
   getToken.mockReset().mockResolvedValue(null);
   deleteToken.mockReset().mockResolvedValue(undefined);
+  unlockKeychain.mockReset().mockResolvedValue(undefined);
 });
 
 describe('connectGitHubWithPAT', () => {
@@ -187,5 +191,81 @@ describe('disconnectService', () => {
 
     expect(removeStorageItem).toHaveBeenCalledWith('github-config');
     expect(connectionsState.github.status).toBe('disconnected');
+  });
+});
+
+describe('a Keychain that refuses to show its dialog', () => {
+  // Tauri rejects a command with the plain string the Rust side returned.
+  const LOCKED = 'keychain_locked';
+  const storedGitHub = { type: 'pat', username: 'octocat', keychainAccount: 'octocat@github.com' };
+  const storedGitLab = {
+    type: 'pat',
+    username: 'me',
+    baseUrl: 'https://gitlab.com',
+    keychainAccount: 'me@gitlab.com'
+  };
+
+  beforeEach(() => {
+    for (const service of ['github', 'gitlab'] as const) {
+      connectionsState[service] = { status: 'disconnected', error: null, lastChecked: null };
+    }
+  });
+
+  function storeBoth(): void {
+    getStorageItem.mockImplementation(async (key: string) =>
+      key === 'github-config' ? storedGitHub : key === 'gitlab-config' ? storedGitLab : null
+    );
+  }
+
+  it('shows the connections as locked, not as lost, and connects nothing', async () => {
+    storeBoth();
+    getToken.mockRejectedValue(LOCKED);
+
+    await initializeConnections();
+
+    expect(connectionsState.github).toEqual({ status: 'locked', error: null, lastChecked: null });
+    expect(connectionsState.gitlab).toEqual({ status: 'locked', error: null, lastChecked: null });
+    expect(safeFetch).not.toHaveBeenCalled();
+    expect(unlockKeychain).not.toHaveBeenCalled();
+  });
+
+  it('still reports any other Keychain failure instead of calling it locked', async () => {
+    storeBoth();
+    getToken.mockRejectedValue('some other failure');
+
+    await expect(initializeConnections()).rejects.toBe('some other failure');
+    expect(connectionsState.github.status).not.toBe('locked');
+  });
+
+  it('unlocks, then connects with the tokens the Keychain now returns', async () => {
+    storeBoth();
+    getToken.mockRejectedValueOnce(LOCKED).mockRejectedValueOnce(LOCKED);
+    await initializeConnections();
+    getToken.mockImplementation(async (forge: string) =>
+      forge === 'github' ? 'ghp_abc' : 'glpat'
+    );
+    safeFetch.mockImplementation(async (url: string) => ({
+      ok: true,
+      json: async () => (url.includes('github') ? { login: 'octocat' } : { username: 'me' })
+    }));
+
+    await unlockConnections();
+
+    expect(unlockKeychain).toHaveBeenCalledTimes(1);
+    expect(connectionsState.github.status).toBe('connected');
+    expect(connectionsState.gitlab.status).toBe('connected');
+  });
+
+  it('stays locked, with a hint, when the dialog is denied', async () => {
+    storeBoth();
+    getToken.mockRejectedValue(LOCKED);
+    await initializeConnections();
+    unlockKeychain.mockRejectedValue('denied');
+
+    await unlockConnections();
+
+    expect(connectionsState.github.status).toBe('locked');
+    expect(connectionsState.github.error).toMatch(/denied|allow/i);
+    expect(safeFetch).not.toHaveBeenCalled();
   });
 });

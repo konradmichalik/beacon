@@ -57,6 +57,7 @@
   onMount(() => {
     let unlistenNotifications: (() => void) | undefined;
     let unlistenSettings: (() => void) | undefined;
+    let unlistenKeychain: (() => void) | undefined;
     let unlistenMuteRules: (() => void) | undefined;
     let unlistenPlatformStatus: (() => void) | undefined;
     let stopExportEffect: (() => void) | undefined;
@@ -113,6 +114,16 @@
           }
         });
         unlistenSettings = await listenForExternalSettingsChanges();
+        // A connection is added or unlocked in the Settings window. Polling only
+        // starts for connected services, so it has to start now.
+        const { listen } = await import('@tauri-apps/api/event');
+        unlistenKeychain = await listen('connections:changed', async () => {
+          await initializeConnections();
+          if (!hasAnyServiceConfigured()) return;
+          startPolling();
+          startPRPolling();
+          if (settingsState.enableIssues) startIssuePolling();
+        });
         setDebugLogChangeCallback((enabled) => {
           if (enabled) {
             startConsoleCapture();
@@ -193,6 +204,7 @@
       stopIssuePolling();
       unlistenNotifications?.();
       unlistenSettings?.();
+      unlistenKeychain?.();
       unlistenMuteRules?.();
       unlistenPlatformStatus?.();
       unlistenPopupShown?.();

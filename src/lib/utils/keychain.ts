@@ -28,6 +28,31 @@ export async function getToken(forge: Forge, account: string): Promise<string | 
   return callKeychain<string | null>('keychain_get_token', { forge, account });
 }
 
+/** What the backend rejects a read with when macOS would have had to show its
+ * authorization dialog and Beacon did not ask for one. */
+const KEYCHAIN_LOCKED = 'keychain_locked';
+
+/** Tauri rejects a command with the plain string the backend returned. */
+export function isKeychainLocked(error: unknown): boolean {
+  return error === KEYCHAIN_LOCKED;
+}
+
+/** Read the Keychain with the macOS dialog allowed. Only ever call this from a
+ * click, nothing in the background may raise that dialog. Rejects when the
+ * dialog is denied. No-op outside Tauri. */
+export async function unlockKeychain(): Promise<void> {
+  if (!isTauri()) return;
+  await callKeychain('keychain_unlock', {});
+}
+
+/** Tells the other windows that a connection was added or unlocked, so the
+ * popup starts polling without a restart. No-op outside Tauri. */
+export async function announceConnectionsChanged(): Promise<void> {
+  if (!isTauri()) return;
+  const { emit } = await import('@tauri-apps/api/event');
+  await emit('connections:changed');
+}
+
 /** Remove the Keychain item for `forge`/`account`. No-op outside Tauri. */
 export async function deleteToken(forge: Forge, account: string): Promise<void> {
   if (!isTauri()) return;
