@@ -141,6 +141,7 @@ export function initExportEffect(): () => void {
       const filteredIssues = issuesEnabled ? getFilteredIssues('all', 'assigned') : [];
       const issuesLoaded = getIssueHasLoadedOnce();
       const ttlSeconds = settingsState.pollingInterval;
+      const reviewWarnHours = settingsState.exportReviewWarnHours;
 
       const input: ExportDecisionInput = {
         exportEnabled,
@@ -152,7 +153,8 @@ export function initExportEffect(): () => void {
         filteredPRs,
         issuesEnabled,
         issuesLoaded,
-        filteredIssues
+        filteredIssues,
+        reviewWarnHours
       };
       evaluateExport(input);
       armExportHeartbeat(input);

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { buildExportSnapshot } from './export-snapshot';
+import { buildExportSnapshot, formatReviewAge } from './export-snapshot';
 import type { ExportSnapshotInput } from './export-snapshot';
 import type { UnifiedNotification, UnifiedPullRequest, UnifiedIssue } from '$lib/types';
 
@@ -245,5 +245,69 @@ describe('buildExportSnapshot', () => {
   it('always produces at least the three core views even when everything is empty', () => {
     const snapshot = buildExportSnapshot(makeInput());
     expect(snapshot?.views.map((v) => v.id)).toEqual(['unread', 'reviews', 'mine']);
+  });
+
+  describe('oldest review view', () => {
+    const requested = (id: string, repository: string, createdAt: string) =>
+      makePR({ id, repository, reviewRequestedFromMe: true, createdAt });
+
+    it('shows age and repository of the oldest request, right after the reviews view', () => {
+      const prs = [
+        requested('1', 'owner/newer', '2026-09-02T11:00:00Z'),
+        requested('2', 'group/sub/older', '2026-09-02T07:00:00Z')
+      ];
+      const snapshot = buildExportSnapshot(makeInput({ filteredPRs: prs }));
+      expect(snapshot?.views.map((v) => v.id)).toEqual([
+        'unread',
+        'reviews',
+        'oldest-review',
+        'mine'
+      ]);
+      expect(snapshot?.views.find((v) => v.id === 'oldest-review')).toEqual({
+        id: 'oldest-review',
+        label: 'Oldest review',
+        value: '5h',
+        detail: 'sub/older',
+        state: 'ok'
+      });
+    });
+
+    it('is left out while no review is requested', () => {
+      const snapshot = buildExportSnapshot(
+        makeInput({ filteredPRs: [makePR({ reviewRequestedFromMe: false })] })
+      );
+      expect(snapshot?.views.some((v) => v.id === 'oldest-review')).toBe(false);
+    });
+
+    it('warns above the configured age, for both review views', () => {
+      const prs = [requested('1', 'owner/repo', '2026-09-02T07:00:00Z')];
+      const relaxed = buildExportSnapshot(makeInput({ filteredPRs: prs, reviewWarnHours: 8 }));
+      const strict = buildExportSnapshot(makeInput({ filteredPRs: prs, reviewWarnHours: 4 }));
+      expect(relaxed?.views.find((v) => v.id === 'oldest-review')?.state).toBe('ok');
+      expect(strict?.views.find((v) => v.id === 'oldest-review')?.state).toBe('warn');
+      expect(strict?.views.find((v) => v.id === 'reviews')?.state).toBe('warn');
+    });
+
+    it('warns after 24 hours by default', () => {
+      const prs = [requested('1', 'owner/repo', '2026-09-01T11:00:00Z')];
+      const snapshot = buildExportSnapshot(makeInput({ filteredPRs: prs }));
+      expect(snapshot?.views.find((v) => v.id === 'oldest-review')).toMatchObject({
+        value: '25h',
+        state: 'warn'
+      });
+    });
+  });
+
+  describe('formatReviewAge', () => {
+    it.each([
+      [0, '0min'],
+      [59 * 60_000, '59min'],
+      [60 * 60_000, '1h'],
+      [47 * 3_600_000, '47h'],
+      [48 * 3_600_000, '2 Tage'],
+      [80 * 3_600_000, '3 Tage']
+    ])('formats %i ms as %s', (ms, text) => {
+      expect(formatReviewAge(ms)).toBe(text);
+    });
   });
 });

@@ -19,6 +19,13 @@
 
   let activeMuteRules = $derived(getMuteRules());
 
+  const reviewWarnOptions = [
+    seg('4', '4 h'),
+    seg('8', '8 h'),
+    seg('24', '1 day'),
+    seg('72', '3 days')
+  ];
+
   let securityTool = $state(false);
   let securityToolError = $state('');
 
@@ -252,4 +259,17 @@
       onchange={(exportData) => updateSettings({ exportData })}
     />
   </SettingsRow>
+  {#if settingsState.exportData}
+    <SettingsRow
+      label="Review request warning"
+      help="The export marks review requests older than this as a warning."
+    >
+      <Segmented
+        label="Review request warning"
+        options={reviewWarnOptions}
+        value={String(settingsState.exportReviewWarnHours)}
+        onChange={(value) => updateSettings({ exportReviewWarnHours: Number(value) })}
+      />
+    </SettingsRow>
+  {/if}
 </SettingsGroup>

@@ -6,10 +6,12 @@ import type {
   UnifiedPullRequest,
   UnifiedIssue
 } from '$lib/types';
+import { repoShortName } from './repository';
 
 const SCHEMA_VERSION = 1;
 const APP_SLUG = 'beacon';
-const STALE_REVIEW_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+export const DEFAULT_REVIEW_WARN_HOURS = 24;
 
 export interface ExportSnapshotInput {
   readonly displayName: string;
@@ -21,6 +23,8 @@ export interface ExportSnapshotInput {
   readonly issuesEnabled: boolean;
   readonly issuesLoaded: boolean;
   readonly filteredIssues: readonly UnifiedIssue[];
+  /** A review request older than this many hours puts both review views in warn. */
+  readonly reviewWarnHours?: number;
   readonly now?: Date;
 }
 
@@ -47,20 +51,57 @@ function unreadView(notifications: readonly UnifiedNotification[]): ExportView {
   };
 }
 
-function reviewsView(prs: readonly UnifiedPullRequest[], now: Date): ExportView {
+function oldestReviewRequest(prs: readonly UnifiedPullRequest[]): UnifiedPullRequest | undefined {
+  return prs
+    .filter((pr) => pr.reviewRequestedFromMe)
+    .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())[0];
+}
+
+function ageMs(pr: UnifiedPullRequest, now: Date): number {
+  return Math.max(now.getTime() - new Date(pr.createdAt).getTime(), 0);
+}
+
+// German like every other on-key string of the Stream Deck plugin. Hours and
+// minutes stay attached to the number, so the plugin draws them as a unit.
+export function formatReviewAge(ms: number): string {
+  const minutes = Math.floor(ms / 60_000);
+  if (minutes < 60) return `${minutes}min`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 48) return `${hours}h`;
+  return `${Math.floor(hours / 24)} Tage`;
+}
+
+function reviewsView(prs: readonly UnifiedPullRequest[], now: Date, warnMs: number): ExportView {
   const requested = prs.filter((pr) => pr.reviewRequestedFromMe);
-  const oldest = [...requested].sort(
-    (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
-  )[0];
-  const isStale = oldest
-    ? now.getTime() - new Date(oldest.createdAt).getTime() > STALE_REVIEW_MS
-    : false;
+  const oldest = oldestReviewRequest(prs);
+  const isStale = oldest ? ageMs(oldest, now) > warnMs : false;
   return {
     id: 'reviews',
     label: 'Review',
     value: String(requested.length),
     detail: oldest?.repository,
     state: requested.length === 0 ? 'idle' : isStale ? 'warn' : 'ok'
+  };
+}
+
+/**
+ * Age and repository of the review request waiting longest. Left out while no
+ * review is requested, so a key cycling through the views skips it.
+ */
+function oldestReviewView(
+  prs: readonly UnifiedPullRequest[],
+  now: Date,
+  warnMs: number
+): ExportView | undefined {
+  const oldest = oldestReviewRequest(prs);
+  if (!oldest) return undefined;
+  const age = ageMs(oldest, now);
+  return {
+    id: 'oldest-review',
+    label: 'Oldest review',
+    value: formatReviewAge(age),
+    detail: repoShortName(oldest.repository),
+    state: age > warnMs ? 'warn' : 'ok'
   };
 }
 
@@ -100,9 +141,12 @@ export function buildExportSnapshot(input: ExportSnapshotInput): ExportSnapshotV
   if (input.issuesEnabled && !input.issuesLoaded) return null;
 
   const now = input.now ?? new Date();
+  const warnMs = (input.reviewWarnHours ?? DEFAULT_REVIEW_WARN_HOURS) * HOUR_MS;
+  const oldestReview = oldestReviewView(input.filteredPRs, now, warnMs);
   const views: ExportView[] = [
     unreadView(input.filteredNotifications),
-    reviewsView(input.filteredPRs, now),
+    reviewsView(input.filteredPRs, now, warnMs),
+    ...(oldestReview ? [oldestReview] : []),
     mineView(input.filteredPRs)
   ];
   if (input.issuesEnabled) {
