@@ -42,6 +42,7 @@ interface Settings {
   globalShortcut: boolean;
   debugLog: boolean;
   exportData: boolean;
+  exportReviewWarnHours: number;
 }
 
 const defaultSettings: Settings = {
@@ -58,7 +59,8 @@ const defaultSettings: Settings = {
   enableIssues: false,
   globalShortcut: true,
   debugLog: false,
-  exportData: false
+  exportData: false,
+  exportReviewWarnHours: 24
 };
 
 export const settingsState: Settings = $state({ ...defaultSettings });
