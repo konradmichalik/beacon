@@ -42,7 +42,7 @@
     "svelte": "^5.63.0",
     "svelte-check": "^4.8.2",
     "tailwind-merge": "^3.7.3",
-    "tailwind-variants": "^4.2.0",
+    "tailwind-variants": "^4.2.1",
     "tailwindcss": "^4.1.18",
     "tw-animate-css": "^1.5.0",
     "typescript": "~5.9.3",
