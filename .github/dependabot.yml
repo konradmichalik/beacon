@@ -28,6 +28,9 @@ updates:
     directory: /src-tauri
     schedule:
       interval: weekly
+    ignore:
+      # Must match the version tauri pulls in, see src-tauri/Cargo.toml
+      - dependency-name: tray-icon
     groups:
       cargo:
         patterns:
